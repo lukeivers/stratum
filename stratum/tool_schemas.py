@@ -18,7 +18,7 @@ SearchBackendFn = Callable[[str, list[str], int], str]
 
 PLAN_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
     "list_files", "read_file", "grep", "web_search", "mcp_list_tools", "mcp_call",
-    "memory_search", "read_artifact_range",
+    "memory_search", "read_artifact_range", "inspect_folded_trace",
 })
 
 SENSITIVE_EDIT_FILES = frozenset({"pyproject.toml", "package.json", "cargo.toml", "go.mod"})
@@ -162,6 +162,20 @@ READONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "end_line": {"type": "integer", "description": "1-indexed inclusive end line (default 150, max window 400)."},
             },
             "required": ["note_id"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "inspect_folded_trace",
+        "description": "Retrieve a bounded, lossless raw tool trace slice from an earlier folded phase (for command output, test tracebacks, or search results dropped during folding).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "File path, symbol, error snippet, or keyword to locate in archived pre-fold traces."},
+                "path": {"type": "string", "description": "Optional workspace-relative file path filter."},
+                "fold_id": {"type": "integer", "description": "Optional specific fold number to inspect."},
+            },
+            "required": ["query"],
         },
     },
 ]

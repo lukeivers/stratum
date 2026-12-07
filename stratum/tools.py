@@ -160,6 +160,7 @@ class WorkspaceTools:
         self._init_runtime_tracking(prior_read_ledger)
 
     def _init_runtime_tracking(self, prior_read_ledger: dict[str, dict[str, Any]] | None) -> None:
+        self.trace_inspector: Callable[..., tuple[str, bool]] | None = None
         self._read_ranges: dict[str, list[tuple[int, int]]] = {}
         self.read_ledger: dict[str, dict[str, Any]] = {}
         self._realpath_ledger: dict[str, str] = {}
@@ -500,6 +501,14 @@ class WorkspaceTools:
                     str(args.get("note_id", "")),
                     start_line=int(args.get("start_line", 1)),
                     end_line=int(args.get("end_line", 150)),
+                )
+            if name == "inspect_folded_trace":
+                raw_fid = args.get("fold_id")
+                fid_val = int(raw_fid) if raw_fid is not None and str(raw_fid).strip() != "" else None
+                return self.inspect_folded_trace(
+                    str(args.get("query", "")),
+                    path=str(args.get("path", "")),
+                    fold_id=fid_val,
                 )
             if name == "mcp_call":
                 raw_tool_args = args.get("arguments")
@@ -989,6 +998,22 @@ class WorkspaceTools:
             tag = "untrusted_artifact" if prov >= TrustTier.T3_EXTERNAL_UNTRUSTED else "untrusted_data"
             body = make_nonce_envelope(tag, body, attrs={"taint": f"T{int(prov)}", "note_id": nid}, prefix="a")
         return body[: self.max_output_chars], False
+
+    def inspect_folded_trace(
+        self,
+        query: str,
+        *,
+        path: str = "",
+        fold_id: int | None = None,
+    ) -> tuple[str, bool]:
+        """Inspect a bounded pre-fold raw tool trace slice via the active controller callback."""
+        clean_q = str(query or "").strip()
+        if not clean_q and not str(path or "").strip():
+            return "ERROR: query or path is required for inspect_folded_trace.", True
+        if not callable(self.trace_inspector):
+            return "No folded trace archives exist in this run yet.", False
+        text, is_err = self.trace_inspector(query=clean_q, path=str(path or "").strip(), fold_id=fold_id)
+        return str(text)[: self.max_output_chars], bool(is_err)
 
     def _gate_mcp_call(
         self,

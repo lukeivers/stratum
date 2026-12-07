@@ -325,6 +325,9 @@ export function createWorkstreamState() {
     previewFiles: [], // { path, url }
     shouldFollow: true,
     collapsedTrail: false,
+    foldCount: 0,
+    unfoldCount: 0,
+    lastCheckpointMode: "",
     done: false,
     error: null,
   };
@@ -459,6 +462,32 @@ export function workstreamMachine(prev, event) {
         ...s,
         phase: "continuing...",
         turnState: { ...s.turnState, phase: "streaming" },
+      },
+      effects: [{ type: "patch_workstream" }],
+    };
+  }
+
+  if (ev.type === "CONTEXT_FOLD") {
+    const mode = ev.checkpointMode === "tentative" ? "tentative" : "crystallized";
+    const foldCount = Math.max(Number(s.foldCount || 0) + 1, Number(ev.foldCount || 0));
+    return {
+      state: {
+        ...s,
+        foldCount,
+        lastCheckpointMode: mode,
+        phase: mode === "tentative" ? "tentative checkpoint..." : "checkpointing context...",
+      },
+      effects: [{ type: "patch_workstream" }],
+    };
+  }
+
+  if (ev.type === "TRACE_UNFOLD") {
+    const unfoldCount = Number(s.unfoldCount || 0) + 1;
+    return {
+      state: {
+        ...s,
+        unfoldCount,
+        phase: "recovering archived trace...",
       },
       effects: [{ type: "patch_workstream" }],
     };

@@ -320,3 +320,11 @@ Permanent log of adversarial catches, UX subtractions, and the mechanical gates 
 - `python -m stratum skills lint`: PASS (`count=3, errors=0, warnings=0`).
 - Zero-Dep Wheel Cold-Install (`uv build --wheel --offline`, `pip install --no-deps`, `find_spec("google") is None`): **PASS** (`stratum==1.0.0`, `stratum terrain`, `stratum skills lint`, `stratum audit-code`).
 - OSS Scrub: `0` em dashes (`U+2014`), `0` personal usernames/paths, `0` personal emails, `0` PII across all scanned files.
+
+## Folding v2 (Reversible Targeted Unfolding, Dependency Contact Map, Hierarchical Crystallization & Convergence Gate)
+
+### Verified Permanent Regression Gates (`tests/test_folding_v2.py` & `tests/test_ui_machines.mjs`)
+
+| Scar ID | Lens | Failure Mode Caught | Fix Location | Permanent Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| `FV2-01` | Physics / Oscillation | On a post-fold stall hop, `record_tool_result()` queued `_pending_fold_reason` before `try_targeted_unfold()` ran, causing the very next `build_request_input()` to fold away the freshly recovered trace slice (`fold -> unfold -> fold` oscillation). | `stratum/phase_folding.py` (`try_targeted_unfold` clears `_pending_fold_reason` and resets cooldown; `record_tool_result` gates high-water folds on `not self._unfold_suppress_boundary`) | `tests/test_folding_v2.py::test_reversible_targeted_unfolding_recovers_from_lossy_fold_and_preserves_prefix` + `test_unfolding_oscillation_guard_headroom_and_t3_nonce_envelope` |

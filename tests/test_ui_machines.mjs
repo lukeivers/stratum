@@ -260,6 +260,15 @@ test("workstreamMachine resets stale phases on tool_result, thought_delta, appro
   ({ state: s, effects } = workstreamMachine(s, { type: "JUMP_TAIL" }));
   assert.equal(s.shouldFollow, true);
   assert.equal(effects[0].type, "scroll_to_tail");
+
+  ({ state: s } = workstreamMachine(s, { type: "CONTEXT_FOLD", foldCount: 1, checkpointMode: "tentative" }));
+  assert.equal(s.foldCount, 1);
+  assert.equal(s.lastCheckpointMode, "tentative");
+  assert.match(s.phase, /tentative checkpoint/);
+
+  ({ state: s } = workstreamMachine(s, { type: "TRACE_UNFOLD", entriesRestored: 2, trigger: "identical_loop" }));
+  assert.equal(s.unfoldCount, 1);
+  assert.match(s.phase, /recovering archived trace/);
 });
 
 test("format.js renders full Markdown h1..h6, nested lists, checklists, emphasis, math, and blocks XSS (P3)", () => {

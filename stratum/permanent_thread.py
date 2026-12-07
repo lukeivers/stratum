@@ -54,6 +54,13 @@ from stratum.fold_physics import (
     get_model_context_window,
     should_fold_for_physics,
 )
+from stratum.fold_state import (
+    ConvergenceAssessment,
+    DependencyContactMap,
+    FoldArchiveRecord,
+    VerifiedUnitLedger,
+    assess_convergence,
+)
 from stratum.folding import AgentLoopRunner, AgentRunResult, DistillerFn, PhaseFoldingController
 from stratum.fs_atomic import atomic_write_json, atomic_write_text
 from stratum.media import (
@@ -392,6 +399,8 @@ _INTERNAL_USER_STEP_PREFIXES = (
     "[Budget notice:",
     "MECHANICAL_GATE_FAILED:",
     "[Phase boundary fold",
+    "[Tentative discovery checkpoint",
+    "[Targeted trace recovery",
 )
 
 
@@ -1252,6 +1261,31 @@ class PermanentThreadEngine:
                 if _scrub_step_payload(st, matches=_matches, note_id=note_id):
                     node.needs_refold = True
                     dirty = True
+        if node.contact_map:
+            cmap = DependencyContactMap.from_dict(node.contact_map)
+            if cmap.scrub_terms(terms_low):
+                node.contact_map = cmap.to_dict()
+                dirty = True
+        if node.verified_units:
+            vled = VerifiedUnitLedger.from_list(node.verified_units)
+            if vled.scrub_terms(terms_low):
+                node.verified_units = vled.to_list()
+                dirty = True
+        if node.fold_archives:
+            kept_arc: list[dict[str, Any]] = []
+            for arc in node.fold_archives:
+                if not isinstance(arc, dict):
+                    continue
+                arc_turn = int(arc.get("turn_id", 0) or 0)
+                arc_ents = [str(e) for e in arc.get("entities", [])]
+                if arc_turn in turn_set or any(_matches(e) for e in arc_ents):
+                    dirty = True
+                    if hard_redact and arc.get("trace_path"):
+                        self._redact_single_event_trace(str(arc["trace_path"]))
+                    continue
+                kept_arc.append(arc)
+            if len(kept_arc) != len(node.fold_archives):
+                node.fold_archives = kept_arc
         if dirty:
             self.save_topic(node)
 
@@ -1722,6 +1756,61 @@ class PermanentThreadEngine:
             refs.update(self.nodes.keys())
         return refs
 
+    def _make_topic_trace_loader(self, node_id: str) -> Callable[[str], list[dict[str, Any]]]:
+        """Return a path-jailed read-only trace loader restricted strictly to `traces/<node_id>/`."""
+        topic_dir = (self.traces_dir / node_id).resolve()
+
+        def _load(rel_trace_path: str) -> list[dict[str, Any]]:
+            clean = str(rel_trace_path or "").strip().replace("\\", "/")
+            if not clean or clean.startswith("/") or ".." in Path(clean).parts:
+                return []
+            cand = (self.state_dir / clean)
+            if not cand.is_file() or cand.is_symlink():
+                return []
+            base_real = os.path.realpath(str(topic_dir))
+            cand_real = os.path.realpath(str(cand))
+            if not cand_real.startswith(base_real.rstrip(os.sep) + os.sep):
+                return []
+            entries: list[dict[str, Any]] = []
+            try:
+                for line in cand.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        entries.append(parsed)
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.debug("Skipping unreadable trace archive %s: %s", clean, exc)
+            return entries
+
+        return _load
+
+    def _assess_topic_convergence(self, topic: StackNode) -> ConvergenceAssessment:
+        """Assess topic grounding vs. open-ended discovery from persisted StackNode structural state."""
+        cmap = DependencyContactMap.from_dict(topic.contact_map)
+        vled = VerifiedUnitLedger.from_list(topic.verified_units)
+        vcounts = vled.counts()
+        passing = vcounts["passing_checks"]
+        failing = vcounts["failing_checks"]
+        t1_count = max(vcounts["constraints"], len(topic.pinned_facts))
+        search_calls = sum(
+            1
+            for st in topic.steps
+            if isinstance(st, dict)
+            and st.get("type") == "function_call"
+            and str(st.get("name") or "") in ("grep", "list_files", "web_search")
+        )
+        return assess_convergence(
+            files_read_count=len(topic.read_ledger),
+            files_modified_count=len(topic.modified_files),
+            verified_check_count=passing + failing,
+            passing_check_count=passing,
+            failing_check_count=failing,
+            t1_constraints_count=t1_count,
+            exploratory_search_count=search_calls,
+            contact_metrics=cmap.convergence_metrics(),
+        )
+
     def evaluate_topic_fold_decision(
         self,
         topic: StackNode,
@@ -1730,7 +1819,7 @@ class PermanentThreadEngine:
         provider: str = "gemini",
         distiller_model: str = "",
     ) -> tuple[FoldDecision, list[dict[str, Any]]]:
-        """Evaluate physics-grounded boundary fold decision using measured usage, tail size, and call rate."""
+        """Evaluate physics-grounded boundary fold decision with Disorder/Convergence Gate."""
         working_tok = topic.active_working_tokens()
         fold_tok = topic.active_foldable_tokens()
         win = max(4096, get_model_context_window(model, provider))
@@ -1742,6 +1831,7 @@ class PermanentThreadEngine:
             topic.turn_count,
             remaining_turns=3,
         )
+        conv = self._assess_topic_convergence(topic)
         eff_dmodel = str(distiller_model or self.distiller_model or DEFAULT_DISTILLER_MODEL)
         dec = should_fold_for_physics(
             working_tokens=working_tok,
@@ -1754,8 +1844,64 @@ class PermanentThreadEngine:
             observed_cached_share=topic.observed_cached_share(),
             distiller_model=eff_dmodel,
             explicit_token_override=self.fold_tokens,
+            convergence_mode=conv.mode,
         )
         return dec, recent_tail
+
+    def _collect_unindexed_topic_traces(self, topic: StackNode, fold_id: int, checkpoint_mode: str) -> list[dict[str, Any]]:
+        """Index any archived `.thread_state/traces/<node_id>/turn_*.jsonl` files covered by this fold."""
+        existing_paths = {str(a.get("trace_path") or "") for a in topic.fold_archives if isinstance(a, dict)}
+        added: list[dict[str, Any]] = []
+        for ev in self.events:
+            if (ev.node_id or ev.topic_id) != topic.node_id or ev.role != "assistant" or not ev.trace_path:
+                continue
+            if ev.trace_path in existing_paths:
+                continue
+            existing_paths.add(ev.trace_path)
+            added.append(
+                FoldArchiveRecord(
+                    fold_id=fold_id,
+                    turn_id=ev.turn_id,
+                    checkpoint_mode="tentative" if checkpoint_mode == "tentative" else "crystallized",
+                    trace_path=ev.trace_path,
+                    start_seq=0,
+                    end_seq=0,
+                    entities=tuple(sorted(f"path:{p}" for p in topic.read_ledger)[:24]),
+                    taint_level=int(topic.taint_level),
+                ).to_dict()
+            )
+        return added
+
+    @staticmethod
+    def _build_topic_checkpoint_steps(
+        topic: StackNode,
+        full_summary: str,
+        *,
+        checkpoint_mode: str,
+        recent_tail: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        label = (
+            f"Tentative Topic Checkpoint #{topic.fold_count}"
+            if checkpoint_mode == "tentative"
+            else f"Lossless Topic Checkpoint #{topic.fold_count}"
+        )
+        if int(topic.taint_level) >= int(TrustTier.T3_EXTERNAL_UNTRUSTED):
+            body_block = make_nonce_envelope(
+                "archived_data",
+                full_summary,
+                attrs={
+                    "taint": f"T{int(topic.taint_level)}",
+                    "node_id": topic.node_id,
+                    "fold": str(topic.fold_count),
+                    "mode": checkpoint_mode,
+                },
+                prefix="a",
+            )
+            ckpt_text = f"[{label} for `{topic.node_id}` (Data-Only)]\n{body_block}"
+        else:
+            ckpt_text = f"[{label} for `{topic.node_id}`]\n{full_summary}"
+        ack_txt = "Tentative topic checkpoint loaded." if checkpoint_mode == "tentative" else "Topic checkpoint loaded."
+        return [make_user_step(ckpt_text), make_model_output_step(ack_txt), *recent_tail]
 
     def _fold_topic_if_needed(
         self,
@@ -1773,56 +1919,55 @@ class PermanentThreadEngine:
             return False, 0.0
 
         controller = PhaseFoldingController(
-            fold_token_threshold=self.fold_tokens,
-            model=model,
-            provider=provider,
-            distiller=self.distiller,
-            taint_level=topic.taint_level,
+            fold_token_threshold=self.fold_tokens, model=model, provider=provider,
+            distiller=self.distiller, taint_level=topic.taint_level,
+            external_trace_loader=self._make_topic_trace_loader(topic.node_id),
         )
-        controller.start(f"Topic `{topic.node_id}` ongoing thread")
-        for rel, meta in topic.read_ledger.items():
-            controller.files_read[rel] = list(meta.get("ranges", []))
+        controller.start_turn(
+            [], make_user_step(f"Topic `{topic.node_id}` ongoing thread"),
+            task_prompt=f"Topic `{topic.node_id}` ongoing thread", prior_read_ledger=topic.read_ledger,
+            prior_contact_map=topic.contact_map, prior_verified_units=topic.verified_units,
+            prior_fold_archives=topic.fold_archives, prior_constraints=topic.pinned_constraints,
+            prior_fold_count=topic.fold_count,
+        )
         controller.files_modified = list(topic.modified_files)
-        for st in topic.steps:
-            controller.phase_steps.append(st)
+        controller.phase_steps.extend(topic.steps)
         res = controller.fold_now(
             new_phase="active_topic",
             reason=f"topic `{topic.node_id}` {dec.reason} ({dec.working_tokens} tok / {dec.context_window} window)",
             source_tokens_override=topic.active_foldable_tokens(),
+            checkpoint_mode=dec.checkpoint_mode,
+            turn_id=self.turn_counter,
         )
         if getattr(res, "aborted_inflation", False):
             return False, res.cost_usd
         topic.fold_count += 1
         topic.needs_refold = False
+        topic.contact_map = controller.contact_map.to_dict()
+        topic.verified_units = controller.verified_ledger.to_list()
+        new_trace_arcs = self._collect_unindexed_topic_traces(topic, topic.fold_count, dec.checkpoint_mode)
+        if new_trace_arcs:
+            topic.fold_archives.extend(new_trace_arcs)
         with self.state_lock:
             self.total_folds += 1
             self.total_distill_cost_usd += res.cost_usd
-        topic.checkpoints.append(res.summary_text)
+        cryst_prefix = controller.verified_ledger.render_markdown(
+            include_stale=True, constraints_only=(dec.checkpoint_mode == "tentative"),
+        )
+        full_summary = f"{cryst_prefix}\n\n{res.summary_text}".strip() if (cryst_prefix and "## Crystallized Verified Units" not in res.summary_text) else res.summary_text
+        topic.checkpoints.append(full_summary)
         if memory_store is not None and not topic.ephemeral:
             memory_store.upsert_memory_item({
                 "memory_id": f"ckpt_{thread_id}_{topic.node_id}_f{topic.fold_count}",
-                "kind": "episode_checkpoint",
-                "subject_key": f"checkpoint_{topic.node_id}",
-                "scope": f"topic:{topic.node_id}",
-                "transferable": 0,
-                "source_thread_id": thread_id,
-                "source_node_id": topic.node_id,
-                "source_turn_id": self.turn_counter,
-                "provenance": int(topic.taint_level),
-                "text": res.summary_text[:3500],
+                "kind": "episode_checkpoint", "subject_key": f"checkpoint_{topic.node_id}",
+                "scope": f"topic:{topic.node_id}", "transferable": 0,
+                "source_thread_id": thread_id, "source_node_id": topic.node_id,
+                "source_turn_id": self.turn_counter, "provenance": int(topic.taint_level),
+                "text": full_summary[:3500],
             })
-        if int(topic.taint_level) >= int(TrustTier.T3_EXTERNAL_UNTRUSTED):
-            body_block = make_nonce_envelope(
-                "archived_data",
-                res.summary_text,
-                attrs={"taint": f"T{int(topic.taint_level)}", "node_id": topic.node_id, "fold": str(topic.fold_count)},
-                prefix="a",
-            )
-            ckpt_text = f"[Lossless Topic Checkpoint #{topic.fold_count} for `{topic.node_id}` (Data-Only)]\n{body_block}"
-        else:
-            ckpt_text = f"[Lossless Topic Checkpoint #{topic.fold_count} for `{topic.node_id}`]\n{res.summary_text}"
-        checkpoint_step = make_user_step(ckpt_text)
-        topic.steps = [checkpoint_step, make_model_output_step("Topic checkpoint loaded."), *recent_tail]
+        topic.steps = self._build_topic_checkpoint_steps(
+            topic, full_summary, checkpoint_mode=dec.checkpoint_mode, recent_tail=recent_tail,
+        )
         topic.reset_measured_working_tokens()
         topic.last_active_at = now_iso_utc()
         self.save_topic(topic)
@@ -1982,6 +2127,22 @@ class PermanentThreadEngine:
             for mod in sorted(tools.edited_files):
                 if mod not in topic.modified_files:
                     topic.modified_files.append(mod)
+        if run_res is not None:
+            if run_res.contact_map:
+                topic.contact_map = dict(run_res.contact_map)
+            if run_res.verified_units:
+                topic.verified_units = list(run_res.verified_units)
+            if run_res.fold_archives:
+                synced_arcs: list[dict[str, Any]] = []
+                for arc in run_res.fold_archives:
+                    if not isinstance(arc, dict):
+                        continue
+                    item = dict(arc)
+                    if not item.get("trace_path") and trace_path:
+                        item["trace_path"] = trace_path
+                        item["turn_id"] = int(turn_id)
+                    synced_arcs.append(item)
+                topic.fold_archives = synced_arcs[-40:]
         for kw in _WORD_RE.findall(user_text.lower()):
             if kw not in _STOPWORDS and kw not in topic.keywords and len(topic.keywords) < 30:
                 topic.keywords.append(kw)
@@ -2442,7 +2603,8 @@ class PermanentThreadEngine:
             topic, memory_store=memory_store, thread_id=thread_id, model=model, provider=prov_id,
         )
         if folded:
-            emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="pre", fold_count=topic.fold_count, distill_cost_usd=round(distill_cost, 6))
+            ckpt_mode = str(topic.fold_archives[-1].get("checkpoint_mode", "crystallized")) if topic.fold_archives else "crystallized"
+            emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="pre", fold_count=topic.fold_count, checkpoint_mode=ckpt_mode, distill_cost_usd=round(distill_cost, 6))
 
         base_prefix, turn_entry, working_tokens, bridge_tokens = self._prepare_turn_request(
             topic=topic, turn_id=turn_id, user_text=user_text, active_skills=active_skills,
@@ -2466,11 +2628,8 @@ class PermanentThreadEngine:
                 on_event({"run_id": rid, "node_id": topic.node_id, "node_title": topic.title, **ev})
 
         controller = PhaseFoldingController(
-            fold_token_threshold=self.fold_tokens,
-            model=model,
-            provider=prov_id,
-            distiller=self.distiller,
-            on_event=_tap if on_event is not None else None,
+            fold_token_threshold=self.fold_tokens, model=model, provider=prov_id,
+            distiller=self.distiller, on_event=_tap if on_event is not None else None,
             taint_level=topic.taint_level,
         )
 
@@ -2487,14 +2646,17 @@ class PermanentThreadEngine:
             backend=backend, tools=tools, system_instruction=sys_prompt, model=model,
             thinking_level=thinking_level, tools_mode=eff_mode, stream=stream, max_steps=max_steps,
             controller=controller, steer_queue=steer_queue, cancel_token=cancel_token,
-            active_skills=active_skills,
-            on_event=_tap if on_event is not None else None, emit_done=False,
-            disable_web_search=disable_web_search,
+            active_skills=active_skills, on_event=_tap if on_event is not None else None,
+            emit_done=False, disable_web_search=disable_web_search,
         )
         emit_event(on_event, "stage_started", run_id=rid, stage_id="stage_1", node_id=topic.node_id, turn_id=turn_id)
         run_res = runner.run_turn(
             base_prefix, turn_entry, task_prompt=user_text, prior_read_ledger=topic.read_ledger,
-            prior_prefix_tokens=topic.last_input_tokens, on_event=_tap if on_event is not None else None,
+            prior_prefix_tokens=topic.last_input_tokens, prior_contact_map=topic.contact_map,
+            prior_verified_units=topic.verified_units, prior_fold_archives=topic.fold_archives,
+            prior_constraints=topic.pinned_constraints, prior_fold_count=topic.fold_count,
+            external_trace_loader=self._make_topic_trace_loader(topic.node_id),
+            on_event=_tap if on_event is not None else None,
         )
         emit_event(on_event, "stage_completed", run_id=rid, stage_id="stage_1", node_id=topic.node_id, halt_reason=run_res.halt_reason)
         return run_res, working_tokens, bridge_tokens, folded, distill_cost, seen_text
@@ -2634,7 +2796,8 @@ class PermanentThreadEngine:
             )
             folded = post_folded
             if post_folded:
-                emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="post", fold_count=topic.fold_count, distill_cost_usd=round(post_dcost, 6))
+                ckpt_mode = str(topic.fold_archives[-1].get("checkpoint_mode", "crystallized")) if topic.fold_archives else "crystallized"
+                emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="post", fold_count=topic.fold_count, checkpoint_mode=ckpt_mode, distill_cost_usd=round(post_dcost, 6))
         if profile_stack is not None:
             observed = ProfileObserver().observe_turn(
                 profile_stack, user_text=user_text, turn_id=turn_id,

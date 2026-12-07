@@ -227,6 +227,9 @@ class StackNode:
     seed_steps: list[dict[str, Any]] = field(default_factory=list)
     steps: list[dict[str, Any]] = field(default_factory=list)
     checkpoints: list[str] = field(default_factory=list)
+    contact_map: dict[str, Any] = field(default_factory=dict)
+    verified_units: list[dict[str, Any]] = field(default_factory=list)
+    fold_archives: list[dict[str, Any]] = field(default_factory=list)
     read_ledger: dict[str, dict[str, Any]] = field(default_factory=dict)
     modified_files: list[str] = field(default_factory=list)
     pinned_constraints: list[ConstraintRecord] = field(default_factory=list)
@@ -393,6 +396,9 @@ class StackNode:
             "seed_steps": list(self.seed_steps),
             "steps": list(self.steps),
             "checkpoints": list(self.checkpoints),
+            "contact_map": dict(self.contact_map),
+            "verified_units": list(self.verified_units),
+            "fold_archives": list(self.fold_archives),
             "read_ledger": dict(self.read_ledger),
             "modified_files": list(self.modified_files),
             "pinned_constraints": [c.to_dict() for c in self.pinned_constraints],
@@ -466,6 +472,9 @@ class StackNode:
             seed_steps=list(data.get("seed_steps", [])),
             steps=list(data.get("steps", [])),
             checkpoints=[str(c) for c in data.get("checkpoints", [])],
+            contact_map=dict(data["contact_map"]) if isinstance(data.get("contact_map"), dict) else {},
+            verified_units=[dict(u) for u in data.get("verified_units", []) if isinstance(u, dict)],
+            fold_archives=[dict(a) for a in data.get("fold_archives", []) if isinstance(a, dict)],
             read_ledger=norm_ledger,
             modified_files=[str(m) for m in data.get("modified_files", [])],
             pinned_constraints=raw_constraints,

@@ -59,6 +59,9 @@ class AgentRunResult:
     tool_timings: list[ToolTiming] = field(default_factory=list)
     phase_steps: list[dict[str, Any]] = field(default_factory=list)
     truncated: bool = False
+    contact_map: dict[str, Any] = field(default_factory=dict)
+    verified_units: list[dict[str, Any]] = field(default_factory=list)
+    fold_archives: list[dict[str, Any]] = field(default_factory=list)
 
 
 class AgentLoopRunner:
@@ -141,6 +144,8 @@ class AgentLoopRunner:
             return str(args.get("query") or "").strip()[:120]
         if name == "read_artifact_range":
             return str(args.get("note_id") or "").strip()[:80]
+        if name == "inspect_folded_trace":
+            return str(args.get("query") or args.get("path") or "").strip()[:120]
         return ""
 
     def _execute_tool_calls(
@@ -173,12 +178,15 @@ class AgentLoopRunner:
                 out_text = f"{out_text}\n\n{hint}"
             preview_txt = out_text[:280].replace("\u2014", " - ")
             written_file = ""
+            file_sha256 = ""
             if not is_err and name in ("write_file", "edit_file"):
                 raw_wf = str(args.get("path") or "").strip().replace("\\", "/")
                 while raw_wf.startswith("./"):
                     raw_wf = raw_wf[2:]
                 if raw_wf and not raw_wf.startswith("/") and ".." not in Path(raw_wf).parts:
                     written_file = raw_wf
+                    if self.tools is not None and written_file in self.tools.read_ledger:
+                        file_sha256 = str(self.tools.read_ledger[written_file].get("sha256") or "")
             emit_event(
                 cb,
                 "tool_result",
@@ -191,9 +199,24 @@ class AgentLoopRunner:
                 result_preview=preview_txt,
                 written_file=written_file,
             )
-            self.controller.record_tool_result(cid, name, args, out_text, is_error=is_err)
+            self.controller.record_tool_result(cid, name, args, out_text, is_error=is_err, file_sha256=file_sha256)
             executed += 1
             if should_halt:
+                fold_epoch = self.controller.effective_fold_count()
+                if self.controller.has_archived_folds() and breaker.can_attempt_unfold_recovery(fold_epoch):
+                    if executed < len(fn_calls):
+                        self.controller.repair_orphaned_calls(reason="pivoted_for_trace_recovery")
+                    unfolded = self.controller.try_targeted_unfold(
+                        trigger=breaker.last_stall_kind or "circuit_breaker",
+                        tool_name=name,
+                        tool_args=args,
+                        result_text=out_text,
+                    )
+                    if unfolded is not None:
+                        breaker.record_unfold_recovery(fold_epoch)
+                        if self.tools is not None and int(unfolded.max_taint) > int(self.tools.taint_level):
+                            self.tools.escalate_taint(unfolded.max_taint, "targeted_unfold")
+                        return executed, None
                 return executed, "circuit_breaker"
         return executed, None
 
@@ -276,6 +299,9 @@ class AgentLoopRunner:
             tool_timings=tool_timings,
             phase_steps=copy.deepcopy(self.controller.phase_steps),
             truncated=bool(truncated),
+            contact_map=self.controller.contact_map.to_dict(),
+            verified_units=self.controller.verified_ledger.to_list(),
+            fold_archives=[a.to_dict() for a in self.controller.fold_archives],
         )
         if self.emit_done:
             emit_event(
@@ -353,6 +379,20 @@ class AgentLoopRunner:
         )
         return True
 
+    def _install_trace_inspector(self) -> Any:
+        if self.tools is None:
+            return None
+        prev = getattr(self.tools, "trace_inspector", None)
+
+        def _inspect_with_taint(*, query: str, path: str = "", fold_id: int | None = None) -> tuple[str, bool]:
+            txt, err = self.controller.inspect_folded_trace_tool(query=query, path=path, fold_id=fold_id)
+            if self.tools is not None and int(self.controller.taint_level) > int(self.tools.taint_level):
+                self.tools.escalate_taint(self.controller.taint_level, "inspect_folded_trace")
+            return txt, err
+
+        self.tools.trace_inspector = _inspect_with_taint
+        return prev
+
     def _run_core(self, *, cb: EventCallback | None) -> AgentRunResult:
         t0 = time.monotonic()
         tool_schemas = schemas_for_mode(self.tools_mode, disable_web_search=self.disable_web_search)
@@ -367,76 +407,72 @@ class AgentLoopRunner:
         halt_reason = "max_steps"
         truncated = had_gate_repair = budget_wrapup_nudged = False
         gate_results: list[SkillGateResult] = []
-
-        for step_num in range(1, self.max_steps + 1):
-            if not self._drain_steering_at_seam(cb):
-                halt_reason = "cancelled_by_user"
-                self.controller.repair_orphaned_calls(reason="cancelled_by_user")
-                break
-            req_steps = self.controller.build_request_input()
-            if getattr(self.controller, "last_fold_aborted", False):
-                self.controller.last_fold_aborted = False
-                _msg, should_halt = breaker.record_fold_aborted()
-                if should_halt:
-                    halt_reason = "circuit_breaker"
-                    break
-            t_hop0 = time.monotonic()
-            try:
-                resp = call_backend_interaction(
-                    self.backend, model=self.model, system_instruction=self.system_instruction,
-                    tools=tool_schemas, input_steps=req_steps, thinking_level=self.thinking_level,
-                    stream=self.stream, on_event=cb,
-                )
-            except BudgetExceededError:
-                if step_num == 1 and totals["cost"] <= 0.0:
-                    raise
-                self.controller.repair_orphaned_calls(reason="budget_exceeded")
-                if not final_text and last_partial_text:
-                    final_text = f"{last_partial_text}\n\n[Budget cap reached before final summary; partial work and spend metrics preserved.]"
-                truncated, halt_reason = True, "budget_exceeded"
-                break
-            self._record_hop_metrics(step_num=step_num, resp=resp, t_hop0=t_hop0, totals=totals, hop_timings=hop_timings, cb=cb)
-            if is_safety_rejection(resp.status):
-                halt_reason = "safety_rejected"
-                final_text = "[Response blocked by provider safety filter; conversation history preserved cleanly.]"
-                break
-
-            self.controller.record_model_response(resp.steps)
-            hop_text = "\n".join(t for t in (extract_text_from_content(st.get("content")) for st in resp.steps if st.get("type") == "model_output") if t).strip()
-            if hop_text:
-                last_partial_text = hop_text
-            fn_calls = [st for st in resp.steps if st.get("type") == "function_call"]
-            if not fn_calls:
-                final_text = hop_text
-                if str(resp.status or "").strip().lower() == "max_tokens":
-                    if not final_text and max_tokens_recoveries < 2 and step_num < self.max_steps:
-                        max_tokens_recoveries += 1
-                        self.controller.append_user_step(
-                            "[Continuation]: Your previous thinking step reached the decode token limit before emitting a tool call or visible answer. "
-                            "Continue from your thought state and emit your next tool call or concise answer now."
-                        )
-                        budget_wrapup_nudged = self._maybe_nudge_budget_wrapup(budget_wrapup_nudged, cb)
-                        continue
-                    truncated, halt_reason = True, "max_tokens"
-                    break
-                gate_results = self._run_skill_gates(final_text)
-                blocking_fails = [g for g in gate_results if g.blocking and not g.passed]
-                if blocking_fails and not had_gate_repair and step_num < self.max_steps:
-                    had_gate_repair = True
-                    self._queue_gate_repair(blocking_fails, gate_results, cb)
-                    continue
-                halt_reason = "completed"
-                break
-
-            ran, early_halt = self._execute_tool_calls(fn_calls, breaker, cb, tool_timings)
-            tool_calls += ran
-            if early_halt is not None:
-                halt_reason = early_halt
-                if early_halt == "cancelled_by_user":
+        prev_inspector = self._install_trace_inspector()
+        try:
+            for step_num in range(1, self.max_steps + 1):
+                if not self._drain_steering_at_seam(cb):
+                    halt_reason = "cancelled_by_user"
                     self.controller.repair_orphaned_calls(reason="cancelled_by_user")
-                break
-            budget_wrapup_nudged = self._maybe_nudge_budget_wrapup(budget_wrapup_nudged, cb)
-
+                    break
+                req_steps = self.controller.build_request_input()
+                if getattr(self.controller, "last_fold_aborted", False):
+                    self.controller.last_fold_aborted = False
+                    if breaker.record_fold_aborted()[1]:
+                        halt_reason = "circuit_breaker"
+                        break
+                t_hop0 = time.monotonic()
+                try:
+                    resp = call_backend_interaction(
+                        self.backend, model=self.model, system_instruction=self.system_instruction,
+                        tools=tool_schemas, input_steps=req_steps, thinking_level=self.thinking_level,
+                        stream=self.stream, on_event=cb,
+                    )
+                except BudgetExceededError:
+                    if step_num == 1 and totals["cost"] <= 0.0:
+                        raise
+                    self.controller.repair_orphaned_calls(reason="budget_exceeded")
+                    if not final_text and last_partial_text:
+                        final_text = f"{last_partial_text}\n\n[Budget cap reached before final summary; partial work and spend metrics preserved.]"
+                    truncated, halt_reason = True, "budget_exceeded"
+                    break
+                self._record_hop_metrics(step_num=step_num, resp=resp, t_hop0=t_hop0, totals=totals, hop_timings=hop_timings, cb=cb)
+                if is_safety_rejection(resp.status):
+                    halt_reason, final_text = "safety_rejected", "[Response blocked by provider safety filter; conversation history preserved cleanly.]"
+                    break
+                self.controller.record_model_response(resp.steps)
+                hop_text = "\n".join(t for t in (extract_text_from_content(st.get("content")) for st in resp.steps if st.get("type") == "model_output") if t).strip()
+                if hop_text:
+                    last_partial_text = hop_text
+                fn_calls = [st for st in resp.steps if st.get("type") == "function_call"]
+                if not fn_calls:
+                    final_text = hop_text
+                    if str(resp.status or "").strip().lower() == "max_tokens":
+                        if not final_text and max_tokens_recoveries < 2 and step_num < self.max_steps:
+                            max_tokens_recoveries += 1
+                            self.controller.append_user_step("[Continuation]: Your previous thinking step reached the decode token limit before emitting a tool call or visible answer. Continue from your thought state and emit your next tool call or concise answer now.")
+                            budget_wrapup_nudged = self._maybe_nudge_budget_wrapup(budget_wrapup_nudged, cb)
+                            continue
+                        truncated, halt_reason = True, "max_tokens"
+                        break
+                    gate_results = self._run_skill_gates(final_text)
+                    blocking_fails = [g for g in gate_results if g.blocking and not g.passed]
+                    if blocking_fails and not had_gate_repair and step_num < self.max_steps:
+                        had_gate_repair = True
+                        self._queue_gate_repair(blocking_fails, gate_results, cb)
+                        continue
+                    halt_reason = "completed"
+                    break
+                ran, early_halt = self._execute_tool_calls(fn_calls, breaker, cb, tool_timings)
+                tool_calls += ran
+                if early_halt is not None:
+                    halt_reason = early_halt
+                    if early_halt == "cancelled_by_user":
+                        self.controller.repair_orphaned_calls(reason="cancelled_by_user")
+                    break
+                budget_wrapup_nudged = self._maybe_nudge_budget_wrapup(budget_wrapup_nudged, cb)
+        finally:
+            if self.tools is not None:
+                self.tools.trace_inspector = prev_inspector
         return self._finalize_run_result(
             t0=t0, final_text=final_text, step_num=step_num, tool_calls=tool_calls,
             halt_reason=halt_reason, totals=totals, gate_results=gate_results,
@@ -459,6 +495,12 @@ class AgentLoopRunner:
         task_prompt: str = "",
         prior_read_ledger: dict[str, dict[str, Any]] | None = None,
         prior_prefix_tokens: int = 0,
+        prior_contact_map: dict[str, Any] | None = None,
+        prior_verified_units: list[dict[str, Any]] | None = None,
+        prior_fold_archives: list[dict[str, Any]] | None = None,
+        prior_constraints: list[Any] | None = None,
+        prior_fold_count: int = 0,
+        external_trace_loader: Any = None,
         on_event: EventCallback | None = None,
     ) -> AgentRunResult:
         cb = on_event or self.on_event
@@ -470,5 +512,11 @@ class AgentLoopRunner:
             task_prompt=task_prompt,
             prior_read_ledger=prior_read_ledger,
             prior_prefix_tokens=prior_prefix_tokens,
+            prior_contact_map=prior_contact_map,
+            prior_verified_units=prior_verified_units,
+            prior_fold_archives=prior_fold_archives,
+            prior_constraints=prior_constraints,
+            prior_fold_count=prior_fold_count,
+            external_trace_loader=external_trace_loader,
         )
         return self._run_core(cb=cb)

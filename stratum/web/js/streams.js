@@ -256,6 +256,31 @@ export function applySseEvent(run, eventType, data) {
     hooks.scheduleStreamPatch(run.localKey, { rail: true });
     return;
   }
+  if (eventType === "fold") {
+    const mode = data.checkpoint_mode === "tentative" ? "tentative" : "crystallized";
+    const fnum = Number(data.fold_count || 1);
+    const label = mode === "tentative" ? "Tentative fold" : "Fold";
+    const receipt = "#" + fnum + (mode === "tentative" ? " (discovery)" : "");
+    run.rail.steps.push({ id: "fold_" + fnum, label, state: "done", receipt });
+    run.phase = mode === "tentative" ? "tentative checkpoint..." : "checkpointing context...";
+    transitionWorkstream(run, { type: "CONTEXT_FOLD", foldCount: fnum, checkpointMode: mode });
+    hooks.scheduleStreamPatch(run.localKey, { rail: true, strip: true });
+    return;
+  }
+  if (eventType === "unfold") {
+    const restored = Number(data.entries_restored || 1);
+    const trig = String(data.trigger || "recovery").replace(/_/g, " ");
+    run.rail.steps.push({
+      id: "unfold_" + run.rail.steps.length,
+      label: "Trace recovery",
+      state: "done",
+      receipt: restored + " slice" + (restored === 1 ? "" : "s") + " (" + trig + ")",
+    });
+    run.phase = "recovering archived trace...";
+    transitionWorkstream(run, { type: "TRACE_UNFOLD", entriesRestored: restored, trigger: trig });
+    hooks.scheduleStreamPatch(run.localKey, { rail: true, strip: true });
+    return;
+  }
   if (eventType === "tool_call") {
     const isWsTool = Boolean(data.name && data.name !== "web_search");
     const firstWsTool = isWsTool && !run.hasWorkspaceTools;

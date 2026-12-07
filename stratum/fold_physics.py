@@ -97,7 +97,7 @@ def estimate_distill_cost_usd(
 
 @dataclass(frozen=True)
 class FoldDecision:
-    """Physics-grounded folding decision with economic & context-window telemetry."""
+    """Physics-grounded folding decision with economic, convergence, & context-window telemetry."""
 
     should_fold: bool
     reason: str
@@ -106,6 +106,8 @@ class FoldDecision:
     pressure_ratio: float
     est_savings_usd: float = 0.0
     est_rewrite_cost_usd: float = 0.0
+    convergence_mode: str = "converged"
+    checkpoint_mode: str = "crystallized"
 
 
 def evaluate_context_pressure(
@@ -114,13 +116,31 @@ def evaluate_context_pressure(
     model: str,
     provider: str = "gemini",
     pressure_threshold: float = CONTEXT_PRESSURE_RATIO,
+    convergence_mode: str = "converged",
 ) -> FoldDecision:
     """Mid-turn fold triggers ONLY on genuine active-model context-window pressure."""
     win = max(4096, get_model_context_window(model, provider))
     ratio = working_tokens / float(win)
+    ckpt_mode = "tentative" if convergence_mode == "discovery" else "crystallized"
     if ratio >= pressure_threshold:
-        return FoldDecision(True, "context_pressure", working_tokens, win, round(ratio, 4))
-    return FoldDecision(False, "within_context_window", working_tokens, win, round(ratio, 4))
+        return FoldDecision(
+            True,
+            "context_pressure",
+            working_tokens,
+            win,
+            round(ratio, 4),
+            convergence_mode=convergence_mode,
+            checkpoint_mode=ckpt_mode,
+        )
+    return FoldDecision(
+        False,
+        "within_context_window",
+        working_tokens,
+        win,
+        round(ratio, 4),
+        convergence_mode=convergence_mode,
+        checkpoint_mode=ckpt_mode,
+    )
 
 
 def evaluate_boundary_breakeven(
@@ -213,9 +233,12 @@ def should_fold_for_physics(
     distiller_provider: str = "",
     distill_cost_usd: float | None = None,
     explicit_token_override: int | None = None,
+    convergence_mode: str = "converged",
 ) -> FoldDecision:
-    """Unified physics-first folding gate (honoring explicit caller override only when set)."""
+    """Unified physics-first folding gate with Disorder/Convergence protection for discovery."""
     win = max(4096, get_model_context_window(model, provider))
+    norm_conv = str(convergence_mode or "converged").strip().lower()
+    ckpt_mode = "tentative" if norm_conv == "discovery" else "crystallized"
     if explicit_token_override is not None and explicit_token_override > 0:
         hit = working_tokens >= int(explicit_token_override)
         return FoldDecision(
@@ -224,12 +247,27 @@ def should_fold_for_physics(
             working_tokens,
             win,
             round(working_tokens / float(win), 4),
+            convergence_mode=norm_conv,
+            checkpoint_mode=ckpt_mode,
         )
     if not at_natural_boundary:
-        return evaluate_context_pressure(working_tokens, model=model, provider=provider)
+        return evaluate_context_pressure(
+            working_tokens, model=model, provider=provider, convergence_mode=norm_conv,
+        )
+    ratio = working_tokens / float(win)
+    if norm_conv == "discovery" and ratio < CONTEXT_PRESSURE_RATIO:
+        return FoldDecision(
+            False,
+            "discovery_protected_keep_warm",
+            working_tokens,
+            win,
+            round(ratio, 4),
+            convergence_mode=norm_conv,
+            checkpoint_mode="tentative",
+        )
     retiring = working_tokens if fold_tokens is None else int(fold_tokens)
     est_sum = est_summary_tokens if est_summary_tokens is not None else max(400, min(2500, retiring // 6))
-    return evaluate_boundary_breakeven(
+    dec = evaluate_boundary_breakeven(
         fold_tokens=retiring,
         est_summary_tokens=est_sum,
         expected_calls=expected_calls,
@@ -244,6 +282,17 @@ def should_fold_for_physics(
         distill_cost_usd=distill_cost_usd,
         working_tokens=working_tokens,
     )
+    return FoldDecision(
+        should_fold=dec.should_fold,
+        reason=dec.reason,
+        working_tokens=dec.working_tokens,
+        context_window=dec.context_window,
+        pressure_ratio=dec.pressure_ratio,
+        est_savings_usd=dec.est_savings_usd,
+        est_rewrite_cost_usd=dec.est_rewrite_cost_usd,
+        convergence_mode=norm_conv,
+        checkpoint_mode=ckpt_mode,
+    )
 
 
 class ProgressCircuitBreaker:
@@ -256,12 +305,14 @@ class ProgressCircuitBreaker:
         max_poll_identical_calls: int = 10,
         max_consecutive_errors: int = 5,
         max_fold_aborts: int = 2,
+        max_unfold_recoveries_per_run: int = 2,
         poll_tools: set[str] | frozenset[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.max_identical_calls = max(2, int(max_identical_calls))
         self.max_poll_identical_calls = max(self.max_identical_calls + 1, int(max_poll_identical_calls))
         self.max_consecutive_errors = max(2, int(max_consecutive_errors))
         self.max_fold_aborts = max(1, int(max_fold_aborts))
+        self.max_unfold_recoveries_per_run = max(1, int(max_unfold_recoveries_per_run))
         self.poll_tools: frozenset[str] = frozenset(
             str(t).strip() for t in (poll_tools or ()) if str(t).strip()
         )
@@ -269,6 +320,11 @@ class ProgressCircuitBreaker:
         self._recent_fingerprints: list[str] = []
         self._consecutive_errors = 0
         self._fold_aborts = 0
+        self._unfold_recoveries_total = 0
+        self._unfold_recoveries_by_fold: dict[int, int] = {}
+        self._recovered_stall_fingerprints: set[str] = set()
+        self.last_stall_kind: str = ""
+        self.last_fingerprint: str = ""
 
     @staticmethod
     def _fingerprint(name: str, args: dict[str, Any], result_text: str) -> str:
@@ -309,6 +365,28 @@ class ProgressCircuitBreaker:
             )
         return None, False
 
+    def can_attempt_unfold_recovery(self, fold_epoch: int) -> bool:
+        """Return True iff one bounded post-fold unfold recovery is still permitted without oscillation."""
+        if fold_epoch <= 0:
+            return False
+        if self._unfold_recoveries_total >= self.max_unfold_recoveries_per_run:
+            return False
+        if self._unfold_recoveries_by_fold.get(int(fold_epoch), 0) >= 1:
+            return False
+        if self.last_fingerprint and self.last_fingerprint in self._recovered_stall_fingerprints:
+            return False
+        return True
+
+    def record_unfold_recovery(self, fold_epoch: int) -> None:
+        """Record one targeted unfold recovery and clear the immediate stall window so the model can pivot."""
+        self._unfold_recoveries_total += 1
+        self._unfold_recoveries_by_fold[int(fold_epoch)] = self._unfold_recoveries_by_fold.get(int(fold_epoch), 0) + 1
+        if self.last_fingerprint:
+            self._recovered_stall_fingerprints.add(self.last_fingerprint)
+        self._recent_fingerprints.clear()
+        self._consecutive_errors = 0
+        self.last_stall_kind = ""
+
     def record(
         self,
         name: str,
@@ -320,6 +398,8 @@ class ProgressCircuitBreaker:
     ) -> tuple[str | None, bool]:
         """Record one tool execution regardless of is_error; return `(message, should_halt)`."""
         fp = self._fingerprint(name, args, result_text)
+        self.last_fingerprint = fp
+        self.last_stall_kind = ""
         self._recent_fingerprints.append(fp)
         if len(self._recent_fingerprints) > self._window_size:
             self._recent_fingerprints = self._recent_fingerprints[-self._window_size :]
@@ -335,6 +415,7 @@ class ProgressCircuitBreaker:
         # 1. Identical repeating tool call + identical outcome (bounded higher for non-error polling tools)
         tail_n = self._recent_fingerprints[-ident_limit:]
         if len(tail_n) == ident_limit and len(set(tail_n)) == 1:
+            self.last_stall_kind = "identical_loop"
             return (
                 f"CIRCUIT_BREAKER (identical_loop): `{name}` repeated {ident_limit}x with identical "
                 "arguments and outcome. Stop retrying the same call and change strategy or report a blocker receipt.",
@@ -344,10 +425,12 @@ class ProgressCircuitBreaker:
         # 2. General repeating cycle of period k = 2..len//2 (A->B->A->B, A->B->C->A->B->C, ...)
         cyc_msg, cyc_halt = self._detect_repeating_cycle()
         if cyc_halt:
+            self.last_stall_kind = "ping_pong_loop" if (cyc_msg and "ping_pong_loop" in cyc_msg) else "repeating_cycle"
             return cyc_msg, True
 
         # 3. Sustained consecutive error storm across tools
         if self._consecutive_errors >= self.max_consecutive_errors:
+            self.last_stall_kind = "error_storm"
             return (
                 f"CIRCUIT_BREAKER (error_storm): {self._consecutive_errors} consecutive tool errors without "
                 "recovery. Halt retries and return a Blocker Receipt with exact error outputs.",
