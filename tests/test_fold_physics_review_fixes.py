@@ -406,3 +406,176 @@ def test_fix5_claude5_models_pricing_fallback_and_anthropic_thinking_level(monke
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3)
+
+
+def test_fix6_circuit_breaker_repairs_orphaned_parallel_calls(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("alpha", encoding="utf-8")
+    (ws / "b.txt").write_text("beta", encoding="utf-8")
+
+    call_idx = 0
+
+    class _ParallelLoopBackend:
+        def create_interaction(self, **kwargs: Any) -> LLMCallResponse:
+            nonlocal call_idx
+            del kwargs
+            call_idx += 1
+            if call_idx <= 2:
+                return LLMCallResponse(
+                    steps=[
+                        {"type": "function_call", "id": f"fc_a_{call_idx}", "name": "read_file", "arguments": {"path": "a.txt"}},
+                    ],
+                    usage=TokenUsage(total_input_tokens=500, total_output_tokens=20),
+                    wall_ms=2.0,
+                )
+            # Hop 3 emits two parallel calls: fc_a_3 trips max_identical_calls=3 before fc_b_3 runs.
+            return LLMCallResponse(
+                steps=[
+                    {"type": "function_call", "id": "fc_a_3", "name": "read_file", "arguments": {"path": "a.txt"}},
+                    {"type": "function_call", "id": "fc_b_3", "name": "read_file", "arguments": {"path": "b.txt"}},
+                ],
+                usage=TokenUsage(total_input_tokens=700, total_output_tokens=20),
+                wall_ms=2.0,
+            )
+
+    tools = WorkspaceTools(ws, readonly=True)
+    runner = AgentLoopRunner(
+        backend=_ParallelLoopBackend(),
+        tools=tools,
+        system_instruction="sys",
+        model="gemini-4-neon",
+    )
+    res = runner.run("Read files")
+    assert res.halt_reason == "circuit_breaker"
+    assert res.tool_calls == 3  # fc_a_1, fc_a_2, fc_a_3 ran; fc_b_3 was skipped on halt
+
+    steps = runner.controller.phase_steps
+    assert _has_balanced_tool_calls(steps) is True
+    repaired = [st for st in steps if st.get("type") == "function_result" and st.get("call_id") == "fc_b_3"]
+    assert len(repaired) == 1
+    assert "circuit_breaker" in json.dumps(repaired[0])
+
+
+def test_fix7_boundary_breakeven_no_call1_double_count() -> None:
+    # Cold cache on Gemini (rate_write == rate_uncached): rewrite_delta is 0, so rewrite_cost equals distill cost only.
+    distill_cost = 0.003
+    cold_gemini = evaluate_boundary_breakeven(
+        fold_tokens=40_000,
+        est_summary_tokens=2_000,
+        expected_calls=1,
+        observed_cached_share=0.0,
+        model="gemini-4-neon",
+        provider="gemini",
+        distill_cost_usd=distill_cost,
+    )
+    assert cold_gemini.est_rewrite_cost_usd == pytest.approx(distill_cost, abs=1e-6)
+    assert cold_gemini.should_fold is True
+
+    # Warm cache on Gemini (observed_cached_share=1.0): rewrite_delta = rate_write - rate_cached.
+    p_gem = _lookup_model_pricing("gemini-4-neon", provider="gemini")
+    rate_write_g = float(p_gem.get("input_cache_write", p_gem["input_uncached"])) / 1_000_000.0
+    rate_cached_g = float(p_gem["input_cached"]) / 1_000_000.0
+    warm_gemini = evaluate_boundary_breakeven(
+        fold_tokens=40_000,
+        est_summary_tokens=2_000,
+        expected_calls=10,
+        observed_cached_share=1.0,
+        model="gemini-4-neon",
+        provider="gemini",
+        distill_cost_usd=distill_cost,
+    )
+    expected_warm_rewrite = 2_000 * (rate_write_g - rate_cached_g) + distill_cost
+    assert warm_gemini.est_rewrite_cost_usd == pytest.approx(expected_warm_rewrite, abs=1e-6)
+
+    # Cold cache on Anthropic (rate_write > rate_uncached): charges only the 1.25x-1.0x write premium, not full 1.25x.
+    p_ant = _lookup_model_pricing("claude-sonnet-5-5", provider="anthropic")
+    rate_write_a = float(p_ant["input_cache_write"]) / 1_000_000.0
+    rate_uncached_a = float(p_ant["input_uncached"]) / 1_000_000.0
+    cold_ant = evaluate_boundary_breakeven(
+        fold_tokens=40_000,
+        est_summary_tokens=2_000,
+        expected_calls=10,
+        observed_cached_share=0.0,
+        model="claude-sonnet-5-5",
+        provider="anthropic",
+        distill_cost_usd=distill_cost,
+    )
+    expected_cold_ant_rewrite = 2_000 * (rate_write_a - rate_uncached_a) + distill_cost
+    assert cold_ant.est_rewrite_cost_usd == pytest.approx(expected_cold_ant_rewrite, abs=1e-6)
+
+
+def test_fix8_poll_tools_alternating_cycle_budget_and_error_halt() -> None:
+    # 1. Alternating healthy poll calls A <-> B must not halt at 2 cycles (4 calls); bounded by max_poll_identical_calls.
+    b_alt = ProgressCircuitBreaker(max_identical_calls=3, max_poll_identical_calls=8, poll_tools={"check_job"})
+    for idx in range(7):
+        job_id = "job_a" if idx % 2 == 0 else "job_b"
+        _msg, halt = b_alt.record("check_job", {"id": job_id}, "status: running", is_error=False)
+        assert halt is False, f"unexpected early halt on alternating poll call {idx + 1}"
+    msg_halt, halt_final = b_alt.record("check_job", {"id": "job_b"}, "status: running", is_error=False)
+    assert halt_final is True and msg_halt is not None and "ping_pong_loop" in msg_halt
+
+    # 2. 3-step alternating healthy poll cycle (a -> b -> c) respects ceil(9 / 3) = 3 cycles (9 calls).
+    b_alt3 = ProgressCircuitBreaker(max_identical_calls=3, max_poll_identical_calls=9, poll_tools={"check_job"})
+    for idx in range(8):
+        job_id = ("a", "b", "c")[idx % 3]
+        assert b_alt3.record("check_job", {"id": job_id}, "running", is_error=False)[1] is False
+    msg3, halt3 = b_alt3.record("check_job", {"id": "c"}, "running", is_error=False)
+    assert halt3 is True and msg3 is not None and "repeating_cycle" in msg3
+
+    # 3. Erroring alternating poll calls still halt immediately at 2 cycles (4 calls).
+    b_alt_err = ProgressCircuitBreaker(max_identical_calls=3, max_poll_identical_calls=10, poll_tools={"check_job"})
+    for idx in range(3):
+        job_id = "job_a" if idx % 2 == 0 else "job_b"
+        assert b_alt_err.record("check_job", {"id": job_id}, "500 error", is_error=True)[1] is False
+    msg_err, halt_err = b_alt_err.record("check_job", {"id": "job_b"}, "500 error", is_error=True)
+    assert halt_err is True and msg_err is not None and "ping_pong_loop" in msg_err
+
+    # 4. Mixed poll + non-poll alternating cycle still halts at 2 cycles (4 calls).
+    b_mixed = ProgressCircuitBreaker(max_identical_calls=3, max_poll_identical_calls=10, poll_tools={"check_job"})
+    seq = [("check_job", {"id": "a"}, "running"), ("read_file", {"path": "x"}, "same")]
+    for idx in range(3):
+        n, a, o = seq[idx % 2]
+        assert b_mixed.record(n, a, o, is_error=False)[1] is False
+    assert b_mixed.record(*seq[1], is_error=False)[1] is True
+
+    # 5. record_unfold_recovery clears fingerprints and poll flags atomically (no slice desync on subsequent polls).
+    b_rec = ProgressCircuitBreaker(max_identical_calls=3, max_poll_identical_calls=8, poll_tools={"check_job"})
+    for _ in range(2):
+        assert b_rec.record("read_file", {"path": "x"}, "same", is_error=False)[1] is False
+    assert b_rec.record("read_file", {"path": "x"}, "same", is_error=False)[1] is True
+    b_rec.record_unfold_recovery(fold_epoch=1)
+    for idx in range(7):
+        job_id = "job_a" if idx % 2 == 0 else "job_b"
+        assert b_rec.record("check_job", {"id": job_id}, "status: running", is_error=False)[1] is False
+    msg_rec, halt_rec = b_rec.record("check_job", {"id": "job_b"}, "status: running", is_error=False)
+    assert halt_rec is True and msg_rec is not None and "ping_pong_loop" in msg_rec
+
+
+def test_fix9_balanced_tool_calls_enforces_adjacency_and_unique_ids() -> None:
+    def _fc(cid: str) -> dict[str, Any]:
+        return {"type": "function_call", "id": cid, "name": "read_file", "arguments": {}}
+
+    def _fr(cid: str) -> dict[str, Any]:
+        return {"type": "function_result", "call_id": cid, "name": "read_file", "result": "ok"}
+
+    u = {"type": "user_input", "content": [{"type": "text", "text": "hi"}]}
+    m = make_model_output_step("done")
+    th = {"type": "thought", "summary": [{"type": "text", "text": "thinking"}]}
+
+    # Valid sequential & parallel batches (including thoughts emitted before or alongside calls in the model turn)
+    assert _has_balanced_tool_calls([u, th, _fc("c1"), _fc("c2"), _fr("c2"), _fr("c1"), m]) is True
+    assert _has_balanced_tool_calls([u, _fc("c1"), th, _fr("c1"), m]) is True
+    assert _has_balanced_tool_calls([u, _fc("c1"), _fr("c1"), _fc("c2"), _fr("c2"), m]) is True
+
+    # Invalid: empty ID or duplicate call ID
+    assert _has_balanced_tool_calls([_fc(""), _fr("")]) is False
+    assert _has_balanced_tool_calls([_fc("c1"), _fr("c1"), _fc("c1"), _fr("c1")]) is False
+    assert _has_balanced_tool_calls([_fc("c1"), _fc("c1"), _fr("c1"), _fr("c1")]) is False
+
+    # Invalid: non-adjacent user_input / model_output / thought / new call interleaved while calls pending
+    assert _has_balanced_tool_calls([_fc("c1"), u, _fr("c1")]) is False
+    assert _has_balanced_tool_calls([_fc("c1"), m, _fr("c1")]) is False
+    assert _has_balanced_tool_calls([_fc("c1"), _fc("c2"), _fr("c1"), _fc("c3"), _fr("c2"), _fr("c3")]) is False
+    assert _has_balanced_tool_calls([_fc("c1"), _fc("c2"), _fr("c1"), th, _fr("c2")]) is False
+    assert _has_balanced_tool_calls([_fr("stray")]) is False

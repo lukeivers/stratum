@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -203,7 +204,8 @@ def evaluate_boundary_breakeven(
         )
     )
     savings = k_calls * (fold_tokens - eff_summary) * eff_in_rate
-    rewrite_cost = (eff_summary * rate_write) + eff_distill
+    rewrite_delta = max(0.0, rate_write - eff_in_rate)
+    rewrite_cost = (eff_summary * rewrite_delta) + eff_distill
     profitable = savings > rewrite_cost
     return FoldDecision(
         should_fold=profitable,
@@ -316,8 +318,8 @@ class ProgressCircuitBreaker:
         self.poll_tools: frozenset[str] = frozenset(
             str(t).strip() for t in (poll_tools or ()) if str(t).strip()
         )
-        self._window_size = max(12, self.max_identical_calls * 2, self.max_poll_identical_calls + 2)
-        self._recent_fingerprints: list[str] = []
+        self._window_size = max(12, self.max_identical_calls * 2, (self.max_poll_identical_calls * 3) // 2 + 2)
+        self._recent_events: list[tuple[str, bool]] = []
         self._consecutive_errors = 0
         self._fold_aborts = 0
         self._unfold_recoveries_total = 0
@@ -333,11 +335,24 @@ class ProgressCircuitBreaker:
         return f"{name}:{args_h}:{res_h}"
 
     def _detect_repeating_cycle(self) -> tuple[str | None, bool]:
-        n_fp = len(self._recent_fingerprints)
-        for period in range(2, (n_fp // 2) + 1):
-            prev_cycle = self._recent_fingerprints[-2 * period : -period]
-            curr_cycle = self._recent_fingerprints[-period:]
+        n_ev = len(self._recent_events)
+        for period in range(2, (n_ev // 2) + 1):
+            prev_ev = self._recent_events[-2 * period : -period]
+            curr_ev = self._recent_events[-period:]
+            prev_cycle = [fp for fp, _ in prev_ev]
+            curr_cycle = [fp for fp, _ in curr_ev]
             if prev_cycle == curr_cycle and len(set(curr_cycle)) >= 2:
+                if all(is_p for _, is_p in curr_ev) and all(is_p for _, is_p in prev_ev):
+                    needed_reps = max(2, math.ceil(self.max_poll_identical_calls / period))
+                    span = needed_reps * period
+                    if n_ev < span:
+                        continue
+                    tail_ev = self._recent_events[-span:]
+                    if not all(is_p for _, is_p in tail_ev) or any(
+                        [fp for fp, _ in tail_ev[i : i + period]] != curr_cycle
+                        for i in range(0, span, period)
+                    ):
+                        continue
                 if period == 2:
                     t_a = curr_cycle[0].split(":", 1)[0]
                     t_b = curr_cycle[1].split(":", 1)[0]
@@ -383,7 +398,7 @@ class ProgressCircuitBreaker:
         self._unfold_recoveries_by_fold[int(fold_epoch)] = self._unfold_recoveries_by_fold.get(int(fold_epoch), 0) + 1
         if self.last_fingerprint:
             self._recovered_stall_fingerprints.add(self.last_fingerprint)
-        self._recent_fingerprints.clear()
+        self._recent_events.clear()
         self._consecutive_errors = 0
         self.last_stall_kind = ""
 
@@ -397,23 +412,22 @@ class ProgressCircuitBreaker:
         is_poll: bool = False,
     ) -> tuple[str | None, bool]:
         """Record one tool execution regardless of is_error; return `(message, should_halt)`."""
+        effective_poll = bool(is_poll or (name in self.poll_tools)) and not is_error
         fp = self._fingerprint(name, args, result_text)
         self.last_fingerprint = fp
         self.last_stall_kind = ""
-        self._recent_fingerprints.append(fp)
-        if len(self._recent_fingerprints) > self._window_size:
-            self._recent_fingerprints = self._recent_fingerprints[-self._window_size :]
+        self._recent_events.append((fp, effective_poll))
+        if len(self._recent_events) > self._window_size:
+            self._recent_events = self._recent_events[-self._window_size :]
 
         if is_error:
             self._consecutive_errors += 1
         else:
             self._consecutive_errors = 0
-
-        effective_poll = bool(is_poll or (name in self.poll_tools)) and not is_error
         ident_limit = self.max_poll_identical_calls if effective_poll else self.max_identical_calls
 
         # 1. Identical repeating tool call + identical outcome (bounded higher for non-error polling tools)
-        tail_n = self._recent_fingerprints[-ident_limit:]
+        tail_n = [ev_fp for ev_fp, _ in self._recent_events[-ident_limit:]]
         if len(tail_n) == ident_limit and len(set(tail_n)) == 1:
             self.last_stall_kind = "identical_loop"
             return (
@@ -439,7 +453,7 @@ class ProgressCircuitBreaker:
 
         # 4. Gentle warning for repeated identical poll calls below max_poll_identical_calls
         if effective_poll:
-            poll_tail = self._recent_fingerprints[-self.max_identical_calls :]
+            poll_tail = [ev_fp for ev_fp, _ in self._recent_events[-self.max_identical_calls :]]
             if len(poll_tail) == self.max_identical_calls and len(set(poll_tail)) == 1:
                 return (
                     f"CIRCUIT_BREAKER_WARNING (poll_in_progress): `{name}` returned unchanged status "
@@ -449,7 +463,7 @@ class ProgressCircuitBreaker:
             return None, False
 
         # 5. Gentle warning when an identical non-poll call happens twice in a row
-        if len(self._recent_fingerprints) >= 2 and self._recent_fingerprints[-1] == self._recent_fingerprints[-2]:
+        if len(self._recent_events) >= 2 and self._recent_events[-1][0] == self._recent_events[-2][0]:
             return (
                 f"CIRCUIT_BREAKER_WARNING (non_progress): `{name}` returned the exact same output twice in a row; "
                 "vary your strategy before calling it again.",

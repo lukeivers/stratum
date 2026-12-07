@@ -252,15 +252,17 @@ class AgentLoopRunner:
             if should_halt:
                 fold_epoch = self.controller.effective_fold_count()
                 if self.controller.has_archived_folds() and breaker.can_attempt_unfold_recovery(fold_epoch):
-                    if executed < len(fn_calls):
-                        self.controller.repair_orphaned_calls(reason="pivoted_for_trace_recovery")
                     unfolded = self.controller.try_targeted_unfold(
                         trigger=breaker.last_stall_kind or "circuit_breaker",
                         tool_name=name,
                         tool_args=args,
                         result_text=out_text,
+                        append_to_steps=False,
                     )
                     if unfolded is not None:
+                        if executed < len(fn_calls):
+                            self.controller.repair_orphaned_calls(reason="pivoted_for_trace_recovery")
+                        self.controller.append_user_step(unfolded.formatted_text)
                         breaker.record_unfold_recovery(fold_epoch)
                         if self.tools is not None and int(unfolded.max_taint) > int(self.tools.taint_level):
                             self.tools.escalate_taint(unfolded.max_taint, "targeted_unfold")
@@ -516,8 +518,8 @@ class AgentLoopRunner:
                 tool_calls += ran
                 if early_halt is not None:
                     halt_reason = early_halt
-                    if early_halt == "cancelled_by_user":
-                        self.controller.repair_orphaned_calls(reason="cancelled_by_user")
+                    if early_halt in ("cancelled_by_user", "circuit_breaker"):
+                        self.controller.repair_orphaned_calls(reason=early_halt)
                     break
                 budget_wrapup_nudged = self._maybe_nudge_budget_wrapup(budget_wrapup_nudged, cb)
         finally:

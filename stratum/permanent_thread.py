@@ -412,22 +412,35 @@ def _is_turn_entry_user_step(step: dict[str, Any]) -> bool:
 
 
 def _has_balanced_tool_calls(steps: list[dict[str, Any]]) -> bool:
-    call_ids: set[str] = set()
-    result_ids: set[str] = set()
+    pending: set[str] = set()
+    seen_calls: set[str] = set()
+    in_results = False
     for st in steps:
         if not isinstance(st, dict):
             continue
         stype = st.get("type")
         if stype == "function_call":
-            cid = str(st.get("id") or "")
-            if cid:
-                call_ids.add(cid)
-        elif stype == "function_result":
-            cid = str(st.get("call_id") or "")
-            if not cid or cid not in call_ids:
+            if in_results and pending:
                 return False
-            result_ids.add(cid)
-    return call_ids == result_ids
+            cid = str(st.get("id") or "").strip()
+            if not cid or cid in seen_calls:
+                return False
+            pending.add(cid)
+            seen_calls.add(cid)
+            in_results = False
+        elif stype == "function_result":
+            cid = str(st.get("call_id") or "").strip()
+            if not cid or cid not in pending:
+                return False
+            pending.remove(cid)
+            in_results = bool(pending)
+        elif stype == "thought":
+            if in_results and pending:
+                return False
+        else:
+            if pending:
+                return False
+    return not pending
 
 
 def _select_safe_recent_tail(steps: list[dict[str, Any]], tail_cap: int) -> list[dict[str, Any]]:
