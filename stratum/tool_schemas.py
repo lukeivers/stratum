@@ -167,13 +167,15 @@ READONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "inspect_folded_trace",
-        "description": "Retrieve a bounded, lossless raw tool trace slice from an earlier folded phase (for command output, test tracebacks, or search results dropped during folding).",
+        "description": "Search or retrieve raw pre-fold or masked tool outputs from the lossless trace archive. Use mode='grep' for compact exact/regex line matches (IDs, log lines, error codes); use mode='slice' (default) for broader context around a file, symbol, or topic.",
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "File path, symbol, error snippet, or keyword to locate in archived pre-fold traces."},
+                "query": {"type": "string", "description": "Exact token, regex pattern (in grep mode), symbol, error snippet, or keyword to locate in archived traces."},
                 "path": {"type": "string", "description": "Optional workspace-relative file path filter."},
                 "fold_id": {"type": "integer", "description": "Optional specific fold number to inspect."},
+                "mode": {"type": "string", "enum": ["grep", "slice"], "description": "Use 'grep' for exact/regex matching lines with +/- context (ultra-compact); 'slice' for ranked entry slices (default)."},
+                "context_lines": {"type": "integer", "description": "Context lines before/after each match in grep mode (0-5, default 1)."},
             },
             "required": ["query"],
         },

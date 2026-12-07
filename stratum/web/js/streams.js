@@ -256,6 +256,13 @@ export function applySseEvent(run, eventType, data) {
     hooks.scheduleStreamPatch(run.localKey, { rail: true });
     return;
   }
+  if (eventType === "mask") {
+    const freed = Number(data.tokens_freed || 0);
+    const receipt = freed >= 1000 ? "~" + Math.round(freed / 1000) + "K tok archived" : freed + " tok archived";
+    run.rail.steps.push({ id: "mask_" + run.rail.steps.length, label: "Archive spill", state: "done", receipt });
+    hooks.scheduleStreamPatch(run.localKey, { rail: true });
+    return;
+  }
   if (eventType === "fold") {
     const mode = data.checkpoint_mode === "tentative" ? "tentative" : "crystallized";
     const fnum = Number(data.fold_count || 1);

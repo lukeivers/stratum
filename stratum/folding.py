@@ -434,8 +434,21 @@ class AgentLoopRunner:
             return None
         prev = getattr(self.tools, "trace_inspector", None)
 
-        def _inspect_with_taint(*, query: str, path: str = "", fold_id: int | None = None) -> tuple[str, bool]:
-            txt, err = self.controller.inspect_folded_trace_tool(query=query, path=path, fold_id=fold_id)
+        def _inspect_with_taint(
+            *,
+            query: str,
+            path: str = "",
+            fold_id: int | None = None,
+            mode: str = "slice",
+            context_lines: int = 1,
+        ) -> tuple[str, bool]:
+            txt, err = self.controller.inspect_folded_trace_tool(
+                query=query,
+                path=path,
+                fold_id=fold_id,
+                mode=mode,
+                context_lines=context_lines,
+            )
             if self.tools is not None and int(self.controller.taint_level) > int(self.tools.taint_level):
                 self.tools.escalate_taint(self.controller.taint_level, "inspect_folded_trace")
             return txt, err
@@ -552,6 +565,7 @@ class AgentLoopRunner:
         prior_fold_archives: list[dict[str, Any]] | None = None,
         prior_constraints: list[Any] | None = None,
         prior_fold_count: int = 0,
+        prior_next_trace_seq: int = 0,
         external_trace_loader: Any = None,
         on_event: EventCallback | None = None,
     ) -> AgentRunResult:
@@ -569,6 +583,7 @@ class AgentLoopRunner:
             prior_fold_archives=prior_fold_archives,
             prior_constraints=prior_constraints,
             prior_fold_count=prior_fold_count,
+            prior_next_trace_seq=prior_next_trace_seq,
             external_trace_loader=external_trace_loader,
         )
         return self._run_core(cb=cb)
