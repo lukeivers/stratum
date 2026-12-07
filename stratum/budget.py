@@ -26,9 +26,8 @@ DEFAULT_MAX_CONCURRENT_RUNS = 4
 # Verified official Standard Paid Tier pricing (USD per 1M tokens) from Gemini API pricing docs.
 # Under the Interactions API, `total_output_tokens` and `total_thought_tokens` are reported
 # separately and billed as their sum at the output rate.
-# Note: `gemini-4-argon` and `gemini-4-carbon` reflect Standard Paid Tier promotional rates
-# ($2.00 / $0.10 / $10.00) effective through November 30, 2026 ($4.00 / $0.20 / $20.00 starting
-# December 1, 2026).
+# Note: `gemini-4-argon` and `gemini-4-carbon` reflect Standard Paid Tier post-Dec-1, 2026
+# regular rates ($4.00 / $0.20 / $20.00 per 1M tokens).
 MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
     "gemini-4-neon": {
         "input_uncached": 3.00,
@@ -41,14 +40,14 @@ MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
         "output_and_thought": 7.50,
     },
     "gemini-4-argon": {
-        "input_uncached": 2.00,
-        "input_cached": 0.10,
-        "output_and_thought": 10.00,
+        "input_uncached": 4.00,
+        "input_cached": 0.20,
+        "output_and_thought": 20.00,
     },
     "gemini-4-carbon": {
-        "input_uncached": 2.00,
-        "input_cached": 0.10,
-        "output_and_thought": 10.00,
+        "input_uncached": 4.00,
+        "input_cached": 0.20,
+        "output_and_thought": 20.00,
     },
     "gemini-3.5-flash-lite": {
         "input_uncached": 0.30,

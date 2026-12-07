@@ -18,9 +18,14 @@ from stratum.engine import (
     calculate_cost_usd,
     call_backend_interaction,
     emit_event,
+    estimate_tokens,
     extract_text_from_content,
 )
-from stratum.fold_physics import ProgressCircuitBreaker
+from stratum.fold_physics import (
+    ProgressCircuitBreaker,
+    format_runtime_meter,
+    get_model_context_window,
+)
 from stratum.phase_folding import (
     DISTILLER_SYSTEM_PROMPT,
     DistillerFn,
@@ -148,15 +153,54 @@ class AgentLoopRunner:
             return str(args.get("query") or args.get("path") or "").strip()[:120]
         return ""
 
+    def _format_hop_meter(
+        self,
+        *,
+        step_num: int,
+        t0: float,
+        totals: dict[str, Any],
+        extra_out_text: str,
+    ) -> str:
+        ctx_tok = self.controller.measured_working_tokens() + estimate_tokens(extra_out_text)
+        win_tok = get_model_context_window(self.model, self.controller.provider)
+        last_u: TokenUsage = totals["last_usage"]
+        cache_pct = (
+            (last_u.total_cached_tokens / float(last_u.total_input_tokens)) * 100.0
+            if last_u.total_input_tokens > 0
+            else 0.0
+        )
+        spent_usd = float(totals["cost"]) + float(self.controller.distill_cost_usd)
+        cap_usd: float | None = None
+        util_fn = getattr(self.backend, "budget_utilization", None)
+        if callable(util_fn):
+            _ratio, b_spent, b_cap = util_fn()
+            if b_cap > 0.0:
+                spent_usd = float(b_spent)
+                cap_usd = float(b_cap)
+        return format_runtime_meter(
+            turn=step_num,
+            ctx_tokens=ctx_tok,
+            window_tokens=win_tok,
+            cache_hit_pct=cache_pct,
+            spent_usd=spent_usd,
+            cap_usd=cap_usd,
+            elapsed_s=time.monotonic() - t0,
+        )
+
     def _execute_tool_calls(
         self,
         fn_calls: list[dict[str, Any]],
         breaker: ProgressCircuitBreaker,
         cb: EventCallback | None,
         tool_timings: list[ToolTiming],
+        *,
+        step_num: int,
+        t0: float,
+        totals: dict[str, Any],
     ) -> tuple[int, str | None]:
         executed = 0
-        for fc in fn_calls:
+        last_idx = len(fn_calls) - 1
+        for idx, fc in enumerate(fn_calls):
             if not self._drain_steering_at_seam(cb):
                 return executed, "cancelled_by_user"
             cid = str(fc["id"])
@@ -199,7 +243,11 @@ class AgentLoopRunner:
                 result_preview=preview_txt,
                 written_file=written_file,
             )
-            self.controller.record_tool_result(cid, name, args, out_text, is_error=is_err, file_sha256=file_sha256)
+            recorded_text = out_text
+            if idx == last_idx or should_halt:
+                meter = self._format_hop_meter(step_num=step_num, t0=t0, totals=totals, extra_out_text=out_text)
+                recorded_text = f"{out_text}\n\n{meter}"
+            self.controller.record_tool_result(cid, name, args, recorded_text, is_error=is_err, file_sha256=file_sha256)
             executed += 1
             if should_halt:
                 fold_epoch = self.controller.effective_fold_count()
@@ -462,7 +510,9 @@ class AgentLoopRunner:
                         continue
                     halt_reason = "completed"
                     break
-                ran, early_halt = self._execute_tool_calls(fn_calls, breaker, cb, tool_timings)
+                ran, early_halt = self._execute_tool_calls(
+                    fn_calls, breaker, cb, tool_timings, step_num=step_num, t0=t0, totals=totals,
+                )
                 tool_calls += ran
                 if early_halt is not None:
                     halt_reason = early_halt

@@ -328,3 +328,12 @@ Permanent log of adversarial catches, UX subtractions, and the mechanical gates 
 | Scar ID | Lens | Failure Mode Caught | Fix Location | Permanent Gate |
 | :--- | :--- | :--- | :--- | :--- |
 | `FV2-01` | Physics / Oscillation | On a post-fold stall hop, `record_tool_result()` queued `_pending_fold_reason` before `try_targeted_unfold()` ran, causing the very next `build_request_input()` to fold away the freshly recovered trace slice (`fold -> unfold -> fold` oscillation). | `stratum/phase_folding.py` (`try_targeted_unfold` clears `_pending_fold_reason` and resets cooldown; `record_tool_result` gates high-water folds on `not self._unfold_suppress_boundary`) | `tests/test_folding_v2.py::test_reversible_targeted_unfolding_recovers_from_lossy_fold_and_preserves_prefix` + `test_unfolding_oscillation_guard_headroom_and_t3_nonce_envelope` |
+
+## Freehand A/B Learnings (Pricing Fix, Prompt Diet & Per-Hop Runtime Meter)
+
+### Verified Permanent Regression Gates (`tests/test_core.py`, `tests/test_folding_v2.py`)
+
+| Scar ID | Lens | Failure Mode Caught | Fix Location | Permanent Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| `FH-01` | Budget | `MODEL_PRICING_PER_1M` kept expired Nov-30 promotional rates (`$2.00 / $0.10 / $10.00`) for `gemini-4-argon` and `gemini-4-carbon`, under-reporting actual post-Dec-1 USD spend by 2x. | `stratum/budget.py` (`$4.00 / $0.20 / $20.00`) | `tests/test_core.py::test_verified_pricing_and_cost_calculation` (asserts `5.48` for both `gemini-4-argon` and `gemini-4-carbon`). |
+| `FH-02` | Physics / Breaker | Appending a time-varying `[meter: ... elapsed=...s]` line before `ProgressCircuitBreaker.record()` or UI `result_preview` would break SHA-256 identical-loop fingerprinting and leak raw meter lines into Web UI tool cards. | `stratum/fold_physics.py` (`format_runtime_meter`), `stratum/folding.py` (`AgentLoopRunner._execute_tool_calls` appends meter strictly on the final tool call of a hop AFTER `breaker.record()` and `preview_txt`) | `tests/test_folding_v2.py::test_runtime_meter_parallel_batch_breaker_safety_and_budget_cap` |

@@ -458,6 +458,33 @@ class ProgressCircuitBreaker:
         return None, False
 
 
+def format_runtime_meter(
+    *,
+    turn: int,
+    ctx_tokens: int,
+    window_tokens: int,
+    cache_hit_pct: float,
+    spent_usd: float,
+    cap_usd: float | None = None,
+    elapsed_s: float = 0.0,
+) -> str:
+    """Format the one-line per-hop runtime telemetry meter appended to a turn's final tool output."""
+    win = max(1, int(window_tokens))
+    ctx = max(0, int(ctx_tokens))
+    pct = min(100.0, (ctx / float(win)) * 100.0)
+    cache_pct = max(0.0, min(100.0, float(cache_hit_pct)))
+    spent = max(0.0, float(spent_usd))
+    elapsed = max(0.0, float(elapsed_s))
+    if cap_usd is not None and float(cap_usd) > 0.0:
+        spend_part = f"spend=${spent:.4f}/${float(cap_usd):.2f}"
+    else:
+        spend_part = f"spend=${spent:.4f}"
+    return (
+        f"[meter: turn={int(turn)} ctx={ctx:,}/{win:,} ({pct:.1f}%) "
+        f"cache_hit={cache_pct:.1f}% {spend_part} elapsed={elapsed:.1f}s]"
+    )
+
+
 __all__ = [
     "CONTEXT_PRESSURE_RATIO",
     "DEFAULT_CONTEXT_WINDOW",
@@ -468,6 +495,7 @@ __all__ = [
     "estimate_expected_remaining_calls",
     "evaluate_boundary_breakeven",
     "evaluate_context_pressure",
+    "format_runtime_meter",
     "get_model_context_window",
     "should_fold_for_physics",
 ]

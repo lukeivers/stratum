@@ -665,3 +665,97 @@ def test_folding_v2_offline_ablation_matrix(tmp_path: Path) -> None:
     assert ablation_report["long_range_recall"] == {"v2_contact_map": True, "v1_chronological": False}
     assert ablation_report["crystallization_stale_catch"] == {"v2_ledger": True, "v1_flat": False}
     assert ablation_report["discovery_protected"] == {"v2_gate": True, "v1_no_gate": False}
+
+
+def test_runtime_meter_parallel_batch_breaker_safety_and_budget_cap(tmp_path: Path) -> None:
+    """Verify 1-line per-hop runtime meter: once per parallel batch, post-breaker, clean preview, capped spend."""
+    from stratum.budget import BudgetLedger, BudgetedBackend
+    from stratum.fold_physics import format_runtime_meter
+    from stratum.prompts import PACKAGE_PROMPTS_DIR, PromptStackLoader, estimate_real_tokens, lint_prompt_file
+
+    # 1. Pure formatter with and without cap
+    capped = format_runtime_meter(
+        turn=3, ctx_tokens=42_912, window_tokens=1_048_576,
+        cache_hit_pct=94.2, spent_usd=0.1234, cap_usd=2.0, elapsed_s=18.4,
+    )
+    assert capped == "[meter: turn=3 ctx=42,912/1,048,576 (4.1%) cache_hit=94.2% spend=$0.1234/$2.00 elapsed=18.4s]"
+    uncapped = format_runtime_meter(
+        turn=1, ctx_tokens=1000, window_tokens=1_048_576,
+        cache_hit_pct=0.0, spent_usd=0.0, cap_usd=None, elapsed_s=0.5,
+    )
+    assert uncapped == "[meter: turn=1 ctx=1,000/1,048,576 (0.1%) cache_hit=0.0% spend=$0.0000 elapsed=0.5s]"
+
+    # 2. Parallel 3-tool batch emits [meter: ...] ONLY on the final tool result and never in SSE preview
+    ws = tmp_path / "meter_ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (ws / "b.py").write_text("B = 2\n", encoding="utf-8")
+    (ws / "c.py").write_text("C = 3\n", encoding="utf-8")
+
+    raw_bk = _ScriptedBackend([
+        LLMCallResponse(
+            steps=[
+                {"type": "function_call", "id": "p1", "name": "read_file", "arguments": {"path": "a.py"}},
+                {"type": "function_call", "id": "p2", "name": "read_file", "arguments": {"path": "b.py"}},
+                {"type": "function_call", "id": "p3", "name": "read_file", "arguments": {"path": "c.py"}},
+            ],
+            usage=TokenUsage(total_input_tokens=10_000, total_cached_tokens=8_000, total_output_tokens=100),
+            wall_ms=5.0,
+        ),
+        LLMCallResponse(
+            steps=[make_model_output_step("Done reading all three.")],
+            usage=TokenUsage(total_input_tokens=12_000, total_cached_tokens=10_000, total_output_tokens=40),
+            wall_ms=3.0,
+        ),
+    ])
+    ledger = BudgetLedger(tmp_path / "ledger.json", global_cap_usd=10.0)
+    budgeted = BudgetedBackend(raw_bk, ledger=ledger, run_id="meter_run", run_max_usd=2.0)
+    events: list[dict[str, Any]] = []
+    res = AgentLoopRunner(
+        backend=budgeted,
+        tools=WorkspaceTools(ws, readonly=True),
+        system_instruction="SYS",
+        model="gemini-4-neon",
+        on_event=events.append,
+        max_steps=5,
+    ).run("Read a, b, c")
+    assert res.halt_reason == "completed"
+    # Hop 2 request saw all 3 function_result steps; only the 3rd carried [meter: ...]
+    hop2_results = [st for st in raw_bk.calls[1]["input_steps"] if st.get("type") == "function_result"]
+    assert len(hop2_results) == 3
+    r_texts = [st["result"][0]["text"] for st in hop2_results]
+    assert "[meter:" not in r_texts[0]
+    assert "[meter:" not in r_texts[1]
+    assert "[meter: turn=1 " in r_texts[2]
+    assert "cache_hit=80.0%" in r_texts[2]
+    assert "/$2.00" in r_texts[2]
+    # SSE tool_result previews stay clean (zero raw [meter:] leak into UI tool cards)
+    tool_res_events = [ev for ev in events if ev.get("type") == "tool_result"]
+    assert len(tool_res_events) == 3
+    assert all("[meter:" not in str(ev.get("result_preview") or "") for ev in tool_res_events)
+
+    # 3. ProgressCircuitBreaker still halts identical loops even as elapsed_s advances between hops
+    loop_bk = _ScriptedBackend([
+        LLMCallResponse(steps=[{"type": "function_call", "id": f"r{i}", "name": "read_file", "arguments": {"path": "a.py"}}], usage=TokenUsage(1000, 500, 20), wall_ms=1.0)
+        for i in range(1, 5)
+    ])
+    loop_res = AgentLoopRunner(
+        backend=loop_bk,
+        tools=WorkspaceTools(ws, readonly=True),
+        system_instruction="SYS",
+        max_steps=6,
+    ).run("Loop read a.py")
+    assert loop_res.halt_reason == "circuit_breaker"
+
+    # 4. Trimmed shipped prompts pass lint with 0 errors and 0 warnings (core_token_budget cleared)
+    loader = PromptStackLoader(config_dir=tmp_path / "cfg", workspace_root=ws)
+    core = loader.load_core()
+    chief = loader.load_persona("chief_of_staff")
+    assert core.lint.ok and len(core.lint.warnings) == 0, f"Core lint warnings: {core.lint.warnings}"
+    assert chief.lint.ok and len(chief.lint.warnings) == 0, f"Persona lint warnings: {chief.lint.warnings}"
+    assert estimate_real_tokens(core.work_body) <= 1500
+    assert estimate_real_tokens(chief.work_body) <= 650
+    assert "[meter:" in core.work_body
+    for rel, kind in (("core_mechanics.md", "core"), ("personas/chief_of_staff.md", "persona")):
+        rep = lint_prompt_file((PACKAGE_PROMPTS_DIR / rel).read_text(encoding="utf-8"), kind=kind)
+        assert rep.ok and len(rep.warnings) == 0

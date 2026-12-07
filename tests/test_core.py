@@ -114,8 +114,9 @@ def test_verified_pricing_and_cost_calculation() -> None:
     assert engine.calculate_cost_usd(u, "gemini-4-neon") == pytest.approx(4.11, rel=1e-6)
     # gemini-4-hydrogen: $1.50 / $0.075 / $7.50 => 0.90 + 0.03 + 1.125 = 2.055
     assert engine.calculate_cost_usd(u, "gemini-4-hydrogen") == pytest.approx(2.055, rel=1e-6)
-    # gemini-4-argon: $2.00 / $0.10 / $10.00 => 1.20 + 0.04 + 1.50 = 2.74
-    assert engine.calculate_cost_usd(u, "gemini-4-argon") == pytest.approx(2.74, rel=1e-6)
+    # gemini-4-argon & gemini-4-carbon (post-Dec-1 rates): $4.00 / $0.20 / $20.00 => 2.40 + 0.08 + 3.00 = 5.48
+    assert engine.calculate_cost_usd(u, "gemini-4-argon") == pytest.approx(5.48, rel=1e-6)
+    assert engine.calculate_cost_usd(u, "gemini-4-carbon") == pytest.approx(5.48, rel=1e-6)
     # gemini-3.5-flash-lite: $0.30 / $0.03 / $2.50 => 0.18 + 0.012 + 0.375 = 0.567
     assert engine.calculate_cost_usd(u, "gemini-3.5-flash-lite") == pytest.approx(0.567, rel=1e-6)
 
