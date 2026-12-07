@@ -246,6 +246,7 @@ class StackNode:
     observed_cacheable_tokens: int = 0
     observed_prefix_cached_tokens: int = 0
     observed_model_calls: int = 0
+    next_trace_seq: int = 0
     last_active_at: str = field(default_factory=now_iso_utc)
 
     def escalate_taint(self, tier: TrustTier | int, source: str = "") -> TrustTier:
@@ -416,6 +417,7 @@ class StackNode:
             "observed_cacheable_tokens": self.observed_cacheable_tokens,
             "observed_prefix_cached_tokens": self.observed_prefix_cached_tokens,
             "observed_model_calls": self.observed_model_calls,
+            "next_trace_seq": self.next_trace_seq,
             "last_active_at": self.last_active_at,
         }
 
@@ -491,6 +493,7 @@ class StackNode:
             observed_cacheable_tokens=max(0, int(data.get("observed_cacheable_tokens", 0) or 0)),
             observed_prefix_cached_tokens=max(0, int(data.get("observed_prefix_cached_tokens", 0) or 0)),
             observed_model_calls=max(0, int(data.get("observed_model_calls", 0) or 0)),
+            next_trace_seq=max(0, int(data.get("next_trace_seq", 0) or 0)),
             last_active_at=str(data.get("last_active_at") or data.get("last_updated") or now_iso_utc()),
         )
 

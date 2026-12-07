@@ -47,6 +47,19 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
 }
 DEFAULT_CONTEXT_WINDOW = 200_000
 CONTEXT_PRESSURE_RATIO = 0.80
+DEFAULT_CACHE_TTL_SECONDS = 300.0
+PROVIDER_CACHE_TTL_SECONDS: dict[str, float] = {
+    "gemini": 300.0,
+    "anthropic": 300.0,
+    "openai": 300.0,
+    "openrouter": 300.0,
+}
+
+
+def get_provider_cache_ttl_seconds(provider: str = "gemini") -> float:
+    """Return conservative prompt KV-cache TTL in seconds for `provider`."""
+    prov = (provider or "").strip().lower()
+    return float(PROVIDER_CACHE_TTL_SECONDS.get(prov, DEFAULT_CACHE_TTL_SECONDS))
 
 
 def get_model_context_window(model: str, provider: str = "gemini") -> int:
@@ -111,6 +124,128 @@ class FoldDecision:
     checkpoint_mode: str = "crystallized"
 
 
+@dataclass(frozen=True)
+class MaskDecision:
+    """Physics-grounded batch tool-output masking decision (zero distiller spend)."""
+
+    should_mask: bool
+    reason: str
+    mask_indices: tuple[int, ...] = ()
+    tokens_freed: int = 0
+    rewrite_suffix_tokens: int = 0
+    est_savings_usd: float = 0.0
+    est_rewrite_cost_usd: float = 0.0
+    net_savings_usd: float = 0.0
+
+
+def _mask_cut_economics(
+    *,
+    cands: list[int],
+    start_pos: int,
+    candidate_savings: dict[int, int],
+    suffix_from: list[int],
+    is_cold: bool,
+    k_calls: float,
+    rate_cached: float,
+    rate_uncached: float,
+    rate_write: float,
+) -> tuple[int, int, float, float, float]:
+    freed = sum(int(candidate_savings[i]) for i in cands[start_pos:])
+    rw_tok = max(0, suffix_from[cands[start_pos]] - freed)
+    if is_cold:
+        sav = (freed * rate_uncached) + (max(0.0, k_calls - 1.0) * freed * rate_cached)
+        rw_delta = max(0.0, rate_write - rate_uncached)
+    else:
+        sav = k_calls * freed * rate_cached
+        rw_delta = max(0.0, rate_write - rate_cached)
+    rw_cost = rw_tok * rw_delta
+    return freed, rw_tok, sav, rw_cost, sav - rw_cost
+
+
+def evaluate_masking_breakeven(
+    *,
+    step_tokens: list[int],
+    candidate_savings: dict[int, int],
+    working_tokens: int,
+    expected_calls: float = 3.0,
+    cache_cold: bool | None = None,
+    idle_seconds: float | None = None,
+    force_pressure: bool = False,
+    model: str = "gemini-4-neon",
+    provider: str = "gemini",
+) -> MaskDecision:
+    """Find the globally optimal prefix-preserving batch of aged tool outputs to mask at $0 distiller cost."""
+    n_steps = len(step_tokens)
+    cands = sorted(idx for idx, saved in candidate_savings.items() if 0 <= int(idx) < n_steps and int(saved) > 0)
+    if not cands:
+        return MaskDecision(False, "no_maskable_outputs")
+
+    suffix_from = [0] * (n_steps + 1)
+    for pos in range(n_steps - 1, -1, -1):
+        suffix_from[pos] = suffix_from[pos + 1] + max(0, int(step_tokens[pos]))
+
+    win = max(4096, get_model_context_window(model, provider))
+    ratio = max(0, int(working_tokens)) / float(win)
+    pressure = bool(force_pressure) or (ratio >= CONTEXT_PRESSURE_RATIO)
+
+    if (provider or "").strip().lower() in _LOCAL_ZERO_COST_PROVIDERS:
+        total_freed = sum(int(candidate_savings[i]) for i in cands)
+        if pressure or (ratio >= 0.50 and total_freed >= 2048):
+            rw = max(0, suffix_from[cands[0]] - total_freed)
+            reason = "context_pressure_mask" if pressure else "local_kv_pressure_mask"
+            return MaskDecision(True, reason, tuple(cands), total_freed, rw)
+        return MaskDecision(False, "local_cache_warm")
+
+    pricing = _lookup_model_pricing(model, provider=provider)
+    rate_cached = pricing["input_cached"] / 1_000_000.0
+    rate_uncached = pricing["input_uncached"] / 1_000_000.0
+    default_write_mult = 1.25 if (provider or "").strip().lower() == "anthropic" else 1.0
+    rate_write = pricing.get("input_cache_write", pricing["input_uncached"] * default_write_mult) / 1_000_000.0
+    k_calls = max(1.0, float(expected_calls))
+    is_cold = (
+        bool(cache_cold)
+        if cache_cold is not None
+        else (float(idle_seconds) >= get_provider_cache_ttl_seconds(provider) if idle_seconds is not None else False)
+    )
+    econ_kw: dict[str, Any] = {
+        "cands": cands,
+        "candidate_savings": candidate_savings,
+        "suffix_from": suffix_from,
+        "is_cold": is_cold,
+        "k_calls": k_calls,
+        "rate_cached": rate_cached,
+        "rate_uncached": rate_uncached,
+        "rate_write": rate_write,
+    }
+    if pressure:
+        freed, rw_tok, sav, rw_cost, net = _mask_cut_economics(start_pos=0, **econ_kw)
+        return MaskDecision(
+            True, "context_pressure_mask", tuple(cands), freed, rw_tok,
+            round(sav, 6), round(rw_cost, 6), round(net, 6),
+        )
+
+    best_s = 0
+    best_stats = _mask_cut_economics(start_pos=0, **econ_kw)
+    for s in range(1, len(cands)):
+        stats = _mask_cut_economics(start_pos=s, **econ_kw)
+        if stats[4] > best_stats[4]:
+            best_s = s
+            best_stats = stats
+
+    freed, rw_tok, sav, rw_cost, net = best_stats
+    ok = net > 0.0
+    return MaskDecision(
+        should_mask=ok,
+        reason="mask_breakeven_positive" if ok else "mask_breakeven_negative",
+        mask_indices=tuple(cands[best_s:]) if ok else (),
+        tokens_freed=freed,
+        rewrite_suffix_tokens=rw_tok,
+        est_savings_usd=round(sav, 6),
+        est_rewrite_cost_usd=round(rw_cost, 6),
+        net_savings_usd=round(net, 6),
+    )
+
+
 def evaluate_context_pressure(
     working_tokens: int,
     *,
@@ -153,6 +288,8 @@ def evaluate_boundary_breakeven(
     calls_per_turn: float = 1.0,
     recent_tail_tokens: int = 0,
     observed_cached_share: float | None = None,
+    cache_cold: bool | None = None,
+    idle_seconds: float | None = None,
     model: str = "gemini-4-neon",
     provider: str = "gemini",
     distiller_model: str = DEFAULT_DISTILLER_MODEL,
@@ -160,7 +297,11 @@ def evaluate_boundary_breakeven(
     distill_cost_usd: float | None = None,
     working_tokens: int | None = None,
 ) -> FoldDecision:
-    """Natural-boundary fold: fold iff net weighted savings over expected calls beat rewrite + distill cost."""
+    """Natural-boundary fold: fold iff true KV-cache savings over expected calls beat rewrite + distill cost."""
+    # `observed_cached_share` is intentionally NOT blended into retiring-prefix savings:
+    # retiring prefix tokens stay warm at `rate_cached` across calls, and blending overall
+    # session cache hit share inflates savings (~7x) while creating a self-reinforcing fold loop.
+    del observed_cached_share
     eff_working = working_tokens if working_tokens is not None else fold_tokens
     win = max(4096, get_model_context_window(model, provider))
     ratio = eff_working / float(win)
@@ -189,9 +330,12 @@ def evaluate_boundary_breakeven(
         turns_rem = 3 if remaining_turns is None else max(1, int(remaining_turns))
         k_calls = max(1.0, float(turns_rem) * max(1.0, float(calls_per_turn)))
 
-    # Weight per-call input cost by observed cached share (default 1.0 = conservative stay-warm assumption).
-    share = 1.0 if observed_cached_share is None else max(0.0, min(1.0, float(observed_cached_share)))
-    eff_in_rate = (share * rate_cached) + ((1.0 - share) * rate_uncached)
+    if cache_cold is not None:
+        is_cold = bool(cache_cold)
+    elif idle_seconds is not None:
+        is_cold = float(idle_seconds) >= get_provider_cache_ttl_seconds(provider)
+    else:
+        is_cold = False
 
     eff_distill = (
         max(0.0, float(distill_cost_usd))
@@ -203,8 +347,15 @@ def evaluate_boundary_breakeven(
             distiller_provider=distiller_provider,
         )
     )
-    savings = k_calls * (fold_tokens - eff_summary) * eff_in_rate
-    rewrite_delta = max(0.0, rate_write - eff_in_rate)
+    saved_tokens = fold_tokens - eff_summary
+    if is_cold:
+        # Cold boundary (TTL expired): Call 1 pays uncached either way; hops 2..k stay warm at rate_cached.
+        savings = (saved_tokens * rate_uncached) + (max(0.0, k_calls - 1.0) * saved_tokens * rate_cached)
+        rewrite_delta = max(0.0, rate_write - rate_uncached)
+    else:
+        # Warm prefix: retiring tokens would be read at rate_cached on every call; Call 1 pays write delta.
+        savings = k_calls * saved_tokens * rate_cached
+        rewrite_delta = max(0.0, rate_write - rate_cached)
     rewrite_cost = (eff_summary * rewrite_delta) + eff_distill
     profitable = savings > rewrite_cost
     return FoldDecision(
@@ -231,6 +382,8 @@ def should_fold_for_physics(
     remaining_turns: int | None = None,
     calls_per_turn: float = 1.0,
     observed_cached_share: float | None = None,
+    cache_cold: bool | None = None,
+    idle_seconds: float | None = None,
     distiller_model: str = DEFAULT_DISTILLER_MODEL,
     distiller_provider: str = "",
     distill_cost_usd: float | None = None,
@@ -277,6 +430,8 @@ def should_fold_for_physics(
         calls_per_turn=calls_per_turn,
         recent_tail_tokens=recent_tail_tokens,
         observed_cached_share=observed_cached_share,
+        cache_cold=cache_cold,
+        idle_seconds=idle_seconds,
         model=model,
         provider=provider,
         distiller_model=distiller_model,
@@ -501,15 +656,20 @@ def format_runtime_meter(
 
 __all__ = [
     "CONTEXT_PRESSURE_RATIO",
+    "DEFAULT_CACHE_TTL_SECONDS",
     "DEFAULT_CONTEXT_WINDOW",
     "FoldDecision",
     "MODEL_CONTEXT_WINDOWS",
+    "MaskDecision",
+    "PROVIDER_CACHE_TTL_SECONDS",
     "ProgressCircuitBreaker",
     "estimate_distill_cost_usd",
     "estimate_expected_remaining_calls",
     "evaluate_boundary_breakeven",
     "evaluate_context_pressure",
+    "evaluate_masking_breakeven",
     "format_runtime_meter",
     "get_model_context_window",
+    "get_provider_cache_ttl_seconds",
     "should_fold_for_physics",
 ]

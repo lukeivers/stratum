@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
@@ -49,8 +50,10 @@ from stratum.engine import (
     make_user_step,
 )
 from stratum.fold_physics import (
+    CONTEXT_PRESSURE_RATIO,
     FoldDecision,
     estimate_expected_remaining_calls,
+    evaluate_masking_breakeven,
     get_model_context_window,
     should_fold_for_physics,
 )
@@ -60,6 +63,7 @@ from stratum.fold_state import (
     FoldArchiveRecord,
     VerifiedUnitLedger,
     assess_convergence,
+    plan_step_output_masking,
 )
 from stratum.folding import AgentLoopRunner, AgentRunResult, DistillerFn, PhaseFoldingController
 from stratum.fs_atomic import atomic_write_json, atomic_write_text
@@ -223,6 +227,22 @@ class ThreadTurnResult:
             self.node_id = self.topic_id
 
 
+
+
+def _seconds_since_iso(ts: str) -> float | None:
+    """Return elapsed non-negative seconds since an ISO-8601 UTC timestamp, or None if unparseable."""
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(norm)
+    except ValueError as exc:
+        logging.getLogger(__name__).debug("Unparseable topic timestamp %r: %s", raw, exc)
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds())
 
 
 def project_node_turn_counts(events: list[TimelineEvent]) -> dict[str, int]:
@@ -1831,6 +1851,7 @@ class PermanentThreadEngine:
         model: str = DEFAULT_MODEL,
         provider: str = "gemini",
         distiller_model: str = "",
+        idle_seconds: float | None = None,
     ) -> tuple[FoldDecision, list[dict[str, Any]]]:
         """Evaluate physics-grounded boundary fold decision with Disorder/Convergence Gate."""
         working_tok = topic.active_working_tokens()
@@ -1846,6 +1867,11 @@ class PermanentThreadEngine:
         )
         conv = self._assess_topic_convergence(topic)
         eff_dmodel = str(distiller_model or self.distiller_model or DEFAULT_DISTILLER_MODEL)
+        eff_idle = (
+            float(idle_seconds)
+            if idle_seconds is not None
+            else (_seconds_since_iso(topic.last_active_at) if topic.turn_count > 0 else 0.0)
+        )
         dec = should_fold_for_physics(
             working_tokens=working_tok,
             fold_tokens=fold_tok,
@@ -1854,7 +1880,7 @@ class PermanentThreadEngine:
             at_natural_boundary=True,
             recent_tail_tokens=tail_tok,
             expected_calls=expected_calls,
-            observed_cached_share=topic.observed_cached_share(),
+            idle_seconds=eff_idle,
             distiller_model=eff_dmodel,
             explicit_token_override=self.fold_tokens,
             convergence_mode=conv.mode,
@@ -1865,6 +1891,7 @@ class PermanentThreadEngine:
         """Index any archived `.thread_state/traces/<node_id>/turn_*.jsonl` files covered by this fold."""
         existing_paths = {str(a.get("trace_path") or "") for a in topic.fold_archives if isinstance(a, dict)}
         added: list[dict[str, Any]] = []
+        norm_mode: Any = checkpoint_mode if checkpoint_mode in ("tentative", "masked") else "crystallized"
         for ev in self.events:
             if (ev.node_id or ev.topic_id) != topic.node_id or ev.role != "assistant" or not ev.trace_path:
                 continue
@@ -1875,7 +1902,7 @@ class PermanentThreadEngine:
                 FoldArchiveRecord(
                     fold_id=fold_id,
                     turn_id=ev.turn_id,
-                    checkpoint_mode="tentative" if checkpoint_mode == "tentative" else "crystallized",
+                    checkpoint_mode=norm_mode,
                     trace_path=ev.trace_path,
                     start_seq=0,
                     end_seq=0,
@@ -1916,6 +1943,68 @@ class PermanentThreadEngine:
         ack_txt = "Tentative topic checkpoint loaded." if checkpoint_mode == "tentative" else "Topic checkpoint loaded."
         return [make_user_step(ckpt_text), make_model_output_step(ack_txt), *recent_tail]
 
+    def _mask_topic_tool_outputs_if_needed(
+        self,
+        topic: StackNode,
+        *,
+        model: str = DEFAULT_MODEL,
+        provider: str = "gemini",
+        idle_seconds: float | None = None,
+        include_latest_turn: bool = False,
+    ) -> tuple[bool, int]:
+        """Tier 1 lossless compaction: spill aged bulky tool outputs in `topic.steps` at $0 distiller cost."""
+        if len(topic.steps) < 4 or self.fold_tokens is not None:
+            return False, 0
+        working_tok = topic.active_working_tokens()
+        win = max(4096, get_model_context_window(model, provider))
+        under_pressure = (working_tok / float(win)) >= CONTEXT_PRESSURE_RATIO
+        if include_latest_turn or under_pressure:
+            keep_tail = 1
+        else:
+            last_user_idx = next(
+                (i for i in range(len(topic.steps) - 1, -1, -1) if isinstance(topic.steps[i], dict) and topic.steps[i].get("type") == "user_input"),
+                -1,
+            )
+            keep_tail = (len(topic.steps) - last_user_idx) if last_user_idx >= 0 else 1
+        step_tok, cand_savings, stubs_by_idx = plan_step_output_masking(
+            topic.steps,
+            keep_recent_tail_steps=keep_tail,
+            taint_level=int(topic.taint_level),
+        )
+        if not cand_savings:
+            return False, 0
+        expected_calls = estimate_expected_remaining_calls(
+            topic.observed_model_calls,
+            topic.turn_count,
+            remaining_turns=3,
+        )
+        eff_idle = (
+            float(idle_seconds)
+            if idle_seconds is not None
+            else (_seconds_since_iso(topic.last_active_at) if topic.turn_count > 0 else 0.0)
+        )
+        dec = evaluate_masking_breakeven(
+            step_tokens=step_tok,
+            candidate_savings=cand_savings,
+            working_tokens=working_tok,
+            expected_calls=expected_calls,
+            idle_seconds=eff_idle,
+            force_pressure=under_pressure,
+            model=model,
+            provider=provider,
+        )
+        if not dec.should_mask or not dec.mask_indices:
+            return False, 0
+        for idx in dec.mask_indices:
+            topic.steps[idx]["result"] = [{"type": "text", "text": stubs_by_idx[idx]}]
+        new_trace_arcs = self._collect_unindexed_topic_traces(topic, topic.fold_count, "masked")
+        if new_trace_arcs:
+            topic.fold_archives.extend(new_trace_arcs)
+            topic.fold_archives = topic.fold_archives[-40:]
+        topic.reset_measured_working_tokens()
+        self.save_topic(topic)
+        return True, dec.tokens_freed
+
     def _fold_topic_if_needed(
         self,
         topic: StackNode,
@@ -1930,6 +2019,14 @@ class PermanentThreadEngine:
         dec, recent_tail = self.evaluate_topic_fold_decision(topic, model=model, provider=provider)
         if not dec.should_fold:
             return False, 0.0
+        if self.fold_tokens is None:
+            masked, _freed = self._mask_topic_tool_outputs_if_needed(
+                topic, model=model, provider=provider, include_latest_turn=True,
+            )
+            if masked:
+                dec, recent_tail = self.evaluate_topic_fold_decision(topic, model=model, provider=provider)
+                if not dec.should_fold:
+                    return False, 0.0
 
         controller = PhaseFoldingController(
             fold_token_threshold=self.fold_tokens, model=model, provider=provider,
@@ -1941,7 +2038,7 @@ class PermanentThreadEngine:
             task_prompt=f"Topic `{topic.node_id}` ongoing thread", prior_read_ledger=topic.read_ledger,
             prior_contact_map=topic.contact_map, prior_verified_units=topic.verified_units,
             prior_fold_archives=topic.fold_archives, prior_constraints=topic.pinned_constraints,
-            prior_fold_count=topic.fold_count,
+            prior_fold_count=topic.fold_count, prior_next_trace_seq=topic.next_trace_seq,
         )
         controller.files_modified = list(topic.modified_files)
         controller.phase_steps.extend(topic.steps)
@@ -2156,6 +2253,9 @@ class PermanentThreadEngine:
                         item["turn_id"] = int(turn_id)
                     synced_arcs.append(item)
                 topic.fold_archives = synced_arcs[-40:]
+            next_seq = int(run_res.folding_stats.get("next_trace_seq", 0) or 0)
+            if next_seq > topic.next_trace_seq:
+                topic.next_trace_seq = next_seq
         for kw in _WORD_RE.findall(user_text.lower()):
             if kw not in _STOPWORDS and kw not in topic.keywords and len(topic.keywords) < 30:
                 topic.keywords.append(kw)
@@ -2583,6 +2683,31 @@ class PermanentThreadEngine:
             topic.node_id, prompt_user_text, active_skills_block=combined_skills, media_blocks=media_blocks,
         )
 
+    def _run_pre_turn_compaction(
+        self,
+        *,
+        rid: str,
+        turn_id: int,
+        topic: StackNode,
+        model: str,
+        provider: str,
+        memory_store: Any,
+        thread_id: str,
+        on_event: EventCallback | None,
+    ) -> tuple[bool, float]:
+        pre_masked, pre_freed = self._mask_topic_tool_outputs_if_needed(
+            topic, model=model, provider=provider,
+        )
+        if pre_masked:
+            emit_event(on_event, "mask", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="pre", tokens_freed=pre_freed)
+        folded, distill_cost = self._fold_topic_if_needed(
+            topic, memory_store=memory_store, thread_id=thread_id, model=model, provider=provider,
+        )
+        if folded:
+            ckpt_mode = str(topic.fold_archives[-1].get("checkpoint_mode", "crystallized")) if topic.fold_archives else "crystallized"
+            emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="pre", fold_count=topic.fold_count, checkpoint_mode=ckpt_mode, distill_cost_usd=round(distill_cost, 6))
+        return folded, distill_cost
+
     def _execute_node_loop(
         self,
         *,
@@ -2612,12 +2737,10 @@ class PermanentThreadEngine:
         media_blocks: list[dict[str, Any]] | None = None,
     ) -> tuple[AgentRunResult, int, int, bool, float, bool]:
         prov_id = str(getattr(backend, "provider_id", "gemini") or "gemini")
-        folded, distill_cost = self._fold_topic_if_needed(
-            topic, memory_store=memory_store, thread_id=thread_id, model=model, provider=prov_id,
+        folded, distill_cost = self._run_pre_turn_compaction(
+            rid=rid, turn_id=turn_id, topic=topic, model=model, provider=prov_id,
+            memory_store=memory_store, thread_id=thread_id, on_event=on_event,
         )
-        if folded:
-            ckpt_mode = str(topic.fold_archives[-1].get("checkpoint_mode", "crystallized")) if topic.fold_archives else "crystallized"
-            emit_event(on_event, "fold", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="pre", fold_count=topic.fold_count, checkpoint_mode=ckpt_mode, distill_cost_usd=round(distill_cost, 6))
 
         base_prefix, turn_entry, working_tokens, bridge_tokens = self._prepare_turn_request(
             topic=topic, turn_id=turn_id, user_text=user_text, active_skills=active_skills,
@@ -2668,6 +2791,7 @@ class PermanentThreadEngine:
             prior_prefix_tokens=topic.last_input_tokens, prior_contact_map=topic.contact_map,
             prior_verified_units=topic.verified_units, prior_fold_archives=topic.fold_archives,
             prior_constraints=topic.pinned_constraints, prior_fold_count=topic.fold_count,
+            prior_next_trace_seq=topic.next_trace_seq,
             external_trace_loader=self._make_topic_trace_loader(topic.node_id),
             on_event=_tap if on_event is not None else None,
         )
@@ -2803,6 +2927,11 @@ class PermanentThreadEngine:
             )
         post_dcost = 0.0
         if not folded:
+            post_masked, post_freed = self._mask_topic_tool_outputs_if_needed(
+                topic, model=model or DEFAULT_MODEL, provider=provider, idle_seconds=0.0,
+            )
+            if post_masked:
+                emit_event(on_event, "mask", run_id=rid, turn_id=turn_id, topic_id=topic.node_id, node_id=topic.node_id, when="post", tokens_freed=post_freed)
             post_folded, post_dcost = self._fold_topic_if_needed(
                 topic, memory_store=memory_store, thread_id=thread_id,
                 model=model or DEFAULT_MODEL, provider=provider,

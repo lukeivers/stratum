@@ -37,6 +37,7 @@ from stratum.engine import (
 )
 from stratum.fold_physics import (
     ProgressCircuitBreaker,
+    evaluate_masking_breakeven,
     get_model_context_window,
     should_fold_for_physics,
 )
@@ -49,6 +50,8 @@ from stratum.fold_state import (
     assess_convergence,
     extract_structural_entities,
     format_entity_label,
+    grep_folded_traces,
+    plan_step_output_masking,
     select_unfold_slice,
 )
 from stratum.transcript_repair import repair_orphaned_tool_calls
@@ -265,7 +268,7 @@ class PhaseFoldingController:
         self.fold_archives: list[FoldArchiveRecord] = []
         self._trace_seq_counter = 0
         self._active_phase_trace_start_seq = 0
-        self._rehydrated_seqs: set[int] = set()
+        self._rehydrated_seqs: set[int | tuple[str, int]] = set()
         self._exploratory_search_count = 0
         self.unfold_count = 0
         self.last_checkpoint_mode = "crystallized"
@@ -273,6 +276,8 @@ class PhaseFoldingController:
         self.last_dead_ends_count = 0
         self.total_high_contact_preserved = 0
         self.total_dead_ends_archived = 0
+        self.masked_outputs_count = 0
+        self.masked_tokens_freed = 0
         self._unfold_suppress_boundary = False
         self._fold_id_offset = 0
 
@@ -296,6 +301,7 @@ class PhaseFoldingController:
         prior_fold_archives: list[dict[str, Any]] | None = None,
         prior_constraints: list[Any] | None = None,
         prior_fold_count: int = 0,
+        prior_next_trace_seq: int = 0,
         external_trace_loader: TraceLoaderFn | None = None,
     ) -> None:
         """Start an intra-turn tool loop with immutable prior node steps and Folding v2 state hydrated."""
@@ -319,6 +325,10 @@ class PhaseFoldingController:
             self.fold_archives = [
                 FoldArchiveRecord.from_dict(a) for a in prior_fold_archives if isinstance(a, dict)
             ]
+        max_arc_end = max((int(a.end_seq) for a in self.fold_archives), default=0)
+        start_seq = max(0, int(prior_next_trace_seq or 0), self.contact_map.last_seq + 1, max_arc_end)
+        self._trace_seq_counter = start_seq
+        self._active_phase_trace_start_seq = start_seq
         for cons in (prior_constraints or ()):
             self.add_t1_constraint(
                 text=str(getattr(cons, "text", cons) or ""),
@@ -847,16 +857,21 @@ class PhaseFoldingController:
             result_text=result_text,
             user_text=query_text,
         )
-        combined_query = " ".join(p for p in (query_text, tool_name, result_text[:600]) if p)
+        eff_tool_hint = "" if tool_name == "inspect_folded_trace" else tool_name
+        combined_query = " ".join(p for p in (query_text, eff_tool_hint, result_text[:600]) if p)
         win = get_model_context_window(self.model, self.provider)
+        # Only stall-triggered automatic unfolds (`append_to_steps=True`) suppress repeat rehydration;
+        # explicit agent `inspect_folded_trace` queries must be able to search different lines of the same entry.
+        skip_keys: set[Any] = self._rehydrated_seqs if append_to_steps else set()
         selection, _reason = select_unfold_slice(
             trigger=trigger,
             query_entities=query_ents,
             query_text=combined_query,
+            exact_query=query_text,
             contact_map=self.contact_map,
             archives=self.fold_archives,
             in_memory_traces=self.trace_entries,
-            already_rehydrated_seqs=self._rehydrated_seqs,
+            already_rehydrated_seqs=skip_keys,
             working_tokens=self.measured_working_tokens(),
             context_window=win,
             controller_taint=self.taint_level,
@@ -867,7 +882,11 @@ class PhaseFoldingController:
             return None
         if int(selection.max_taint) > int(self.taint_level):
             self.taint_level = selection.max_taint
-        self._rehydrated_seqs.update(selection.seqs)
+        if append_to_steps:
+            if selection.rehydrated_keys:
+                self._rehydrated_seqs.update(selection.rehydrated_keys)
+            else:
+                self._rehydrated_seqs.update(selection.seqs)
         if selection.restored_entities:
             self.contact_map.pin_entities(set(selection.restored_entities))
         self.unfold_count += 1
@@ -893,8 +912,50 @@ class PhaseFoldingController:
         query: str,
         path: str = "",
         fold_id: int | None = None,
+        mode: str = "slice",
+        context_lines: int = 1,
     ) -> tuple[str, bool]:
         """Agent-initiated read-only targeted trace lookup for `inspect_folded_trace` tool calls."""
+        if not self.fold_archives and not self.trace_entries:
+            return "No folded trace archives exist in this run yet.", False
+        norm_mode = str(mode or "slice").strip().lower()
+        if norm_mode == "grep":
+            win = get_model_context_window(self.model, self.provider)
+            sel, _reason = grep_folded_traces(
+                pattern=query,
+                archives=self.fold_archives,
+                in_memory_traces=self.trace_entries,
+                working_tokens=self.measured_working_tokens(),
+                context_window=win,
+                controller_taint=self.taint_level,
+                external_trace_loader=self._external_trace_loader,
+                path_filter=path,
+                fold_id_filter=fold_id,
+                context_lines=context_lines,
+            )
+            if sel is None:
+                return (
+                    f"No archived trace lines matched pattern={query!r}"
+                    + (f" path={path!r}" if path else "")
+                    + ".",
+                    False,
+                )
+            if int(sel.max_taint) > int(self.taint_level):
+                self.taint_level = sel.max_taint
+            if sel.restored_entities:
+                self.contact_map.pin_entities(set(sel.restored_entities))
+            self.unfold_count += 1
+            emit_event(
+                self.on_event,
+                "unfold",
+                trigger="agent_grep",
+                mode="grep",
+                fold_ids=list(sel.fold_ids),
+                entries_restored=len(sel.entries),
+                est_tokens=sel.est_tokens,
+                taint_level=int(sel.max_taint),
+            )
+            return sel.formatted_text, False
         if not self.fold_archives:
             return "No folded trace archives exist in this run yet.", False
         args_hint = {"path": path} if path.strip() else {}
@@ -920,11 +981,116 @@ class PhaseFoldingController:
         """Public access to the current active phase step list."""
         return self._phase_steps
 
+    def _recent_tail_step_count(self) -> int:
+        """Keep the active trailing tool-call exchange untouched during intra-turn masking."""
+        n = len(self._phase_steps)
+        if n <= 2:
+            return n
+        # Protect everything from the latest `thought`/`function_call` + `function_result` group to the end.
+        tail_start = n - 1
+        while tail_start > 1 and self._phase_steps[tail_start - 1].get("type") == "function_result":
+            tail_start -= 1
+        while tail_start > 1 and self._phase_steps[tail_start - 1].get("type") in ("function_call", "thought"):
+            tail_start -= 1
+        return max(2, n - tail_start)
+
+    def mask_aged_tool_outputs(
+        self,
+        *,
+        expected_calls: float = 3.0,
+        force_pressure: bool = False,
+    ) -> int:
+        """Tier 1 lossless compaction: spill aged bulky tool outputs to stubs at $0 distiller cost."""
+        if len(self._phase_steps) <= 3:
+            return 0
+        keep_tail = self._recent_tail_step_count()
+        seq_by_call_id = {
+            str(ent.get("call_id") or ""): int(ent["seq"])
+            for ent in self.trace_entries
+            if ent.get("call_id") and "seq" in ent
+        }
+        step_tok, cand_savings, stubs_by_idx = plan_step_output_masking(
+            self._phase_steps,
+            keep_recent_tail_steps=keep_tail,
+            seq_by_call_id=seq_by_call_id,
+            taint_level=int(self.taint_level),
+        )
+        if not cand_savings:
+            return 0
+        dec = evaluate_masking_breakeven(
+            step_tokens=step_tok,
+            candidate_savings=cand_savings,
+            working_tokens=self.measured_working_tokens(),
+            expected_calls=expected_calls,
+            force_pressure=force_pressure,
+            model=self.model,
+            provider=self.provider,
+        )
+        if not dec.should_mask or not dec.mask_indices:
+            return 0
+        masked_seqs: list[int] = []
+        for idx in dec.mask_indices:
+            st = self._phase_steps[idx]
+            st["result"] = [{"type": "text", "text": stubs_by_idx[idx]}]
+            cid = str(st.get("call_id") or "")
+            if cid in seq_by_call_id:
+                masked_seqs.append(seq_by_call_id[cid])
+        if masked_seqs:
+            lo_s, hi_s = min(masked_seqs), max(masked_seqs) + 1
+            already_cov = any(
+                (not a.trace_path) and a.start_seq <= lo_s and a.end_seq >= hi_s
+                for a in self.fold_archives
+            )
+            if not already_cov:
+                ents = sorted({
+                    e
+                    for s in masked_seqs
+                    for e in self.contact_map.seq_entities.get(s, ())
+                })[:40]
+                self.fold_archives.append(
+                    FoldArchiveRecord(
+                        fold_id=self.effective_fold_count(),
+                        turn_id=0,
+                        checkpoint_mode="masked",
+                        trace_path="",
+                        start_seq=lo_s,
+                        end_seq=hi_s,
+                        entities=tuple(ents),
+                        taint_level=int(self.taint_level),
+                    )
+                )
+        self.masked_outputs_count += len(dec.mask_indices)
+        self.masked_tokens_freed += dec.tokens_freed
+        # Reset provider-measured working token cache so next check reflects post-mask step size.
+        self.last_input_tokens = 0
+        self.last_cached_tokens = 0
+        self._hop1_input_tokens = 0
+        self._prev_hop_prefix_tokens = 0
+        self._last_output_tokens = 0
+        self._pending_chars_since_usage = 0
+        emit_event(
+            self.on_event,
+            "mask",
+            masked_count=len(dec.mask_indices),
+            tokens_freed=dec.tokens_freed,
+            reason=dec.reason,
+            est_savings_usd=dec.est_savings_usd,
+            est_rewrite_cost_usd=dec.est_rewrite_cost_usd,
+        )
+        return dec.tokens_freed
+
     def build_request_input(self) -> list[dict[str, Any]]:
         if self._pending_fold_reason is not None:
             new_phase, reason = self._pending_fold_reason.split("|", 1)
             self._pending_fold_reason = None
-            self.fold_now(new_phase=new_phase, reason=reason)
+            physics_only = self.fold_token_threshold is None and self.fold_chars_threshold is None
+            skip_fold = False
+            if physics_only:
+                freed = self.mask_aged_tool_outputs(force_pressure=True)
+                if freed > 0 and not self._is_bloated():
+                    skip_fold = True
+            if not skip_fold:
+                self.fold_now(new_phase=new_phase, reason=reason)
         if not self._base_prefix_steps:
             return copy.deepcopy(self._phase_steps)
         return [*copy.deepcopy(self._base_prefix_steps), *copy.deepcopy(self._phase_steps)]
@@ -1060,6 +1226,9 @@ class PhaseFoldingController:
             "distill_input_tokens": self.distill_input_tokens,
             "distill_output_tokens": self.distill_output_tokens + self.distill_thought_tokens,
             "total_tool_output_chars": self.total_tool_output_chars,
+            "masked_outputs_count": self.masked_outputs_count,
+            "masked_tokens_freed": self.masked_tokens_freed,
+            "next_trace_seq": self._trace_seq_counter,
         }
 
 

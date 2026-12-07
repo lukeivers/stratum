@@ -505,10 +505,14 @@ class WorkspaceTools:
             if name == "inspect_folded_trace":
                 raw_fid = args.get("fold_id")
                 fid_val = int(raw_fid) if raw_fid is not None and str(raw_fid).strip() != "" else None
+                raw_ctx = args.get("context_lines", 1)
+                ctx_val = int(raw_ctx) if raw_ctx is not None and str(raw_ctx).strip() != "" else 1
                 return self.inspect_folded_trace(
                     str(args.get("query", "")),
                     path=str(args.get("path", "")),
                     fold_id=fid_val,
+                    mode=str(args.get("mode", "slice")),
+                    context_lines=ctx_val,
                 )
             if name == "mcp_call":
                 raw_tool_args = args.get("arguments")
@@ -1005,14 +1009,22 @@ class WorkspaceTools:
         *,
         path: str = "",
         fold_id: int | None = None,
+        mode: str = "slice",
+        context_lines: int = 1,
     ) -> tuple[str, bool]:
-        """Inspect a bounded pre-fold raw tool trace slice via the active controller callback."""
+        """Inspect a bounded pre-fold/masked raw tool trace slice or grep lines via the controller callback."""
         clean_q = str(query or "").strip()
         if not clean_q and not str(path or "").strip():
             return "ERROR: query or path is required for inspect_folded_trace.", True
         if not callable(self.trace_inspector):
             return "No folded trace archives exist in this run yet.", False
-        text, is_err = self.trace_inspector(query=clean_q, path=str(path or "").strip(), fold_id=fold_id)
+        text, is_err = self.trace_inspector(
+            query=clean_q,
+            path=str(path or "").strip(),
+            fold_id=fold_id,
+            mode=str(mode or "slice").strip().lower(),
+            context_lines=int(context_lines),
+        )
         return str(text)[: self.max_output_chars], bool(is_err)
 
     def _gate_mcp_call(

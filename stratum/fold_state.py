@@ -39,6 +39,12 @@ _QUERY_STOPWORDS = frozenset({
     "where", "into", "about", "your", "please", "need", "want", "error", "failed",
     "tool", "call", "line", "file", "output", "result", "none", "true", "false",
 })
+MASKED_OUTPUT_PREFIX = "[Output archived to trace"
+_STUB_HIGHLIGHT_RE = re.compile(
+    r"\b(?:error|fail|failed|failure|traceback|exception|assertionerror|passed|exit code|return code|fatal|panic)\b",
+    re.IGNORECASE,
+)
+_UNTRUSTED_MASK_TOOLS = frozenset({"web_search", "mcp_call"})
 
 
 def _norm_rel_path(raw: str) -> str:
@@ -106,7 +112,7 @@ def extract_structural_entities(
         if _looks_like_symbol(kw):
             entities.add(f"sym:{kw}")
 
-    scan_blob = "\n".join(p for p in (user_text[:4000], result_text[:6000]) if p)
+    scan_blob = "\n".join(p for p in (user_text, result_text) if p)
     for m in _PYTEST_NODE_RE.findall(scan_blob):
         entities.add(f"test:{m}")
         file_part = _norm_rel_path(m.split("::", 1)[0])
@@ -842,7 +848,7 @@ class FoldArchiveRecord:
 
     fold_id: int
     turn_id: int = 0
-    checkpoint_mode: Literal["crystallized", "tentative"] = "crystallized"
+    checkpoint_mode: Literal["crystallized", "tentative", "masked"] = "crystallized"
     trace_path: str = ""
     start_seq: int = 0
     end_seq: int = 0
@@ -866,7 +872,7 @@ class FoldArchiveRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FoldArchiveRecord":
         raw_mode = str(data.get("checkpoint_mode") or "crystallized")
-        mode: Any = "tentative" if raw_mode == "tentative" else "crystallized"
+        mode: Any = raw_mode if raw_mode in ("tentative", "masked") else "crystallized"
         return cls(
             fold_id=int(data.get("fold_id", 1)),
             turn_id=int(data.get("turn_id", 0)),
@@ -892,6 +898,7 @@ class UnfoldSelection:
     max_taint: TrustTier
     formatted_text: str
     reason: str
+    rehydrated_keys: tuple[tuple[str, int], ...] = ()
 
 
 def _query_keywords(text: str) -> set[str]:
@@ -908,9 +915,9 @@ def _collect_archived_candidates(
     in_memory_traces: list[dict[str, Any]],
     external_trace_loader: Callable[[str], list[dict[str, Any]]] | None,
     fold_id_filter: int | None,
-) -> list[tuple[int, int, int, dict[str, Any]]]:
-    """Return `(fold_id, seq, archive_taint, entry)` tuples from in-memory and disk archives."""
-    candidates: list[tuple[int, int, int, dict[str, Any]]] = []
+) -> list[tuple[int, str, int, int, dict[str, Any]]]:
+    """Return `(fold_id, source_key, seq, archive_taint, entry)` tuples from in-memory and disk archives."""
+    candidates: list[tuple[int, str, int, int, dict[str, Any]]] = []
     seen_ids: set[tuple[str, int]] = set()
     for rec in archives:
         if fold_id_filter is not None and rec.fold_id != int(fold_id_filter):
@@ -925,7 +932,7 @@ def _collect_archived_candidates(
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)
-                candidates.append((rec.fold_id, seq, rec.taint_level, entry))
+                candidates.append((rec.fold_id, rec.trace_path, seq, rec.taint_level, entry))
             continue
         for idx, entry in enumerate(in_memory_traces):
             seq = int(entry.get("seq", idx))
@@ -934,7 +941,7 @@ def _collect_archived_candidates(
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)
-                candidates.append((rec.fold_id, seq, rec.taint_level, entry))
+                candidates.append((rec.fold_id, "mem", seq, rec.taint_level, entry))
     return candidates
 
 
@@ -942,23 +949,33 @@ def _score_unfold_candidate(
     entry: dict[str, Any],
     *,
     seq: int,
+    source_key: str = "mem",
     direct_entities: set[str],
     neighbor_entities: set[str],
     q_words: set[str],
     contact_map: DependencyContactMap,
+    exact_query: str = "",
 ) -> tuple[float, set[str]]:
-    ents = set(contact_map.seq_entities.get(seq, ()))
+    # Only consult live in-memory `contact_map.seq_entities` for current-turn in-memory entries;
+    # disk archives from prior turns must extract directly so legacy seq resets cannot shadow entities.
+    ents = set(contact_map.seq_entities.get(seq, ())) if source_key == "mem" else set()
+    raw_res = str(entry.get("result") or "")
     if not ents:
         ents = extract_structural_entities(
             tool=str(entry.get("tool") or ""),
             args=entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {},
-            result_text=str(entry.get("result") or ""),
+            result_text=raw_res,
         )
     direct_hits = ents & direct_entities
     hop_hits = (ents & neighbor_entities) - direct_entities
-    blob = f"{entry.get('tool', '')} {json.dumps(entry.get('arguments') or {}, sort_keys=True)} {str(entry.get('result') or '')[:3000]}"
+    args_str = json.dumps(entry.get("arguments") or {}, sort_keys=True)
+    blob = f"{entry.get('tool', '')} {args_str} {raw_res}"
     word_hits = len(_query_keywords(blob) & q_words) if q_words else 0
-    score = (len(direct_hits) * 20.0) + (len(hop_hits) * 8.0) + (word_hits * 2.5)
+    exact_boost = 0.0
+    clean_exact = (exact_query or "").strip().lower()
+    if len(clean_exact) >= 3 and clean_exact in blob.lower():
+        exact_boost = 25.0
+    score = (len(direct_hits) * 20.0) + (len(hop_hits) * 8.0) + (word_hits * 2.5) + exact_boost
     if score <= 0.0:
         return 0.0, ents
     if entry.get("is_error"):
@@ -968,17 +985,85 @@ def _score_unfold_candidate(
     return score, ents
 
 
+def _clip_result_around_matches(
+    raw_res: str,
+    entry_cap: int,
+    *,
+    exact_query: str = "",
+    q_words: set[str] | None = None,
+) -> str:
+    """Clip an oversized result around query match lines instead of blindly dropping the middle."""
+    if len(raw_res) <= entry_cap or entry_cap <= 240:
+        return raw_res
+    lines = raw_res.splitlines()
+    if not lines:
+        return raw_res[:entry_cap]
+    clean_exact = (exact_query or "").strip().lower()
+    words = q_words or set()
+    best_idx: int | None = None
+    best_score = 0
+    for idx, ln in enumerate(lines):
+        low = ln.lower()
+        sc = 0
+        if len(clean_exact) >= 3 and clean_exact in low:
+            sc += 100
+        if words:
+            sc += sum(1 for w in words if w in low)
+        if sc > best_score:
+            best_score = sc
+            best_idx = idx
+    if best_idx is None:
+        head_n = int(entry_cap * 0.65)
+        tail_n = max(80, entry_cap - head_n - 40)
+        return raw_res[:head_n] + "\n... [clipped for headroom] ...\n" + raw_res[-tail_n:]
+
+    # Expand symmetrically line-by-line around the best matching line within `entry_cap`.
+    lo = hi = best_idx
+    chosen_len = len(lines[best_idx])
+    budget = max(160, entry_cap - 96)
+    while lo > 0 or hi < len(lines) - 1:
+        grew = False
+        if lo > 0:
+            add_l = len(lines[lo - 1]) + 1
+            if chosen_len + add_l <= budget:
+                lo -= 1
+                chosen_len += add_l
+                grew = True
+        if hi < len(lines) - 1:
+            add_r = len(lines[hi + 1]) + 1
+            if chosen_len + add_r <= budget:
+                hi += 1
+                chosen_len += add_r
+                grew = True
+        if not grew:
+            break
+    body = "\n".join(lines[lo : hi + 1])
+    if len(body) > budget:
+        # Single very long matching line: center around the character match.
+        pos = body.lower().find(clean_exact) if len(clean_exact) >= 3 else -1
+        if pos < 0:
+            pos = 0
+        half = budget // 2
+        c_lo = max(0, pos - half)
+        c_hi = min(len(body), c_lo + budget)
+        body = body[c_lo:c_hi]
+    prefix = f"... [lines 1-{lo} omitted] ...\n" if lo > 0 else ""
+    suffix = f"\n... [lines {hi + 2}-{len(lines)} omitted] ..." if hi < len(lines) - 1 else ""
+    return f"{prefix}{body}{suffix}"
+
+
 def _format_unfold_selection(
     *,
-    chosen: list[tuple[int, int, int, dict[str, Any], set[str], str]],
+    chosen: list[tuple[int, str, int, int, dict[str, Any], set[str], str]],
     trigger: str,
     max_taint_int: int,
 ) -> UnfoldSelection:
-    chosen.sort(key=lambda item: item[1])
+    chosen.sort(key=lambda item: (item[0], item[2]))
     fold_ids = tuple(sorted({c[0] for c in chosen}))
-    seqs = tuple(c[1] for c in chosen)
-    restored_ents = tuple(sorted({e for c in chosen for e in c[4]}))
-    body = "\n\n".join(c[5] for c in chosen)
+    seqs = tuple(c[2] for c in chosen)
+    rehydrated_keys = tuple((c[1], c[2]) for c in chosen)
+    restored_ents = tuple(sorted({e for c in chosen for e in c[5]}))
+    body = "\n\n".join(c[6] for c in chosen)
     final_taint = TrustTier(max(0, min(3, max_taint_int)))
     fold_list_str = ", ".join(f"#{f}" for f in fold_ids)
     if int(final_taint) >= int(TrustTier.T3_EXTERNAL_UNTRUSTED):
@@ -1007,7 +1092,7 @@ def _format_unfold_selection(
             "Use this restored raw trace evidence to pivot cleanly without repeating the stalled call."
         )
     return UnfoldSelection(
-        entries=tuple(c[3] for c in chosen),
+        entries=tuple(c[4] for c in chosen),
         fold_ids=fold_ids,
         seqs=seqs,
         restored_entities=restored_ents,
@@ -1015,7 +1100,147 @@ def _format_unfold_selection(
         max_taint=final_taint,
         formatted_text=formatted,
         reason="ok",
+        rehydrated_keys=rehydrated_keys,
     )
+
+
+def _grep_entry_snippets(
+    raw_res: str,
+    *,
+    rx: re.Pattern[str],
+    ctx_n: int,
+    remaining_matches: int,
+) -> tuple[list[str], int]:
+    """Extract merged `+/- ctx_n` line snippets matching `rx` up to `remaining_matches`."""
+    lines = raw_res.splitlines()
+    hit_indices = [idx for idx, ln in enumerate(lines) if rx.search(ln)]
+    if not hit_indices or remaining_matches <= 0:
+        return [], 0
+    windows: list[list[int]] = []
+    matched = 0
+    for idx in hit_indices:
+        if matched >= remaining_matches:
+            break
+        matched += 1
+        lo = max(0, idx - ctx_n)
+        hi = min(len(lines) - 1, idx + ctx_n)
+        if windows and lo <= windows[-1][1] + 1:
+            windows[-1][1] = max(windows[-1][1], hi)
+        else:
+            windows.append([lo, hi])
+    snippets = [
+        "\n".join(
+            f"L{ln_i + 1}: {lines[ln_i].replace(chr(0x2014), ' - ')}"
+            for ln_i in range(lo, hi + 1)
+        )
+        for lo, hi in windows
+    ]
+    return snippets, matched
+
+
+def grep_folded_traces(
+    *,
+    pattern: str,
+    archives: list[FoldArchiveRecord],
+    in_memory_traces: list[dict[str, Any]],
+    working_tokens: int,
+    context_window: int,
+    controller_taint: TrustTier = TrustTier.T1_HUMAN_DIRECT,
+    external_trace_loader: Callable[[str], list[dict[str, Any]]] | None = None,
+    path_filter: str = "",
+    fold_id_filter: int | None = None,
+    context_lines: int = 1,
+    max_headroom_ratio: float = 0.75,
+    max_slice_tokens: int = 2000,
+    max_matches: int = 20,
+) -> tuple[UnfoldSelection | None, str]:
+    """Exact/regex line-level grep across archived lossless traces (compact ~40-200 token recall)."""
+    clean_pat = str(pattern or "").strip()
+    if not clean_pat:
+        return None, "empty_pattern"
+    if not archives and not in_memory_traces:
+        return None, "no_archived_folds"
+    safe_cap = int(max(4096, context_window) * max_headroom_ratio)
+    available_tokens = safe_cap - max(0, int(working_tokens))
+    if available_tokens < 64:
+        return None, "insufficient_context_headroom"
+    token_budget = min(available_tokens, max(128, int(max_slice_tokens)))
+
+    try:
+        rx = re.compile(clean_pat, re.IGNORECASE)
+    except re.error:
+        rx = re.compile(re.escape(clean_pat), re.IGNORECASE)
+
+    norm_path = _norm_rel_path(path_filter) if path_filter else ""
+    ctx_n = max(0, min(5, int(context_lines)))
+    eff_archives = list(archives) or [
+        FoldArchiveRecord(
+            fold_id=0, checkpoint_mode="masked", start_seq=0,
+            end_seq=max((int(e.get("seq", i)) for i, e in enumerate(in_memory_traces)), default=0) + 1,
+        )
+    ]
+    raw_candidates = _collect_archived_candidates(
+        archives=eff_archives, in_memory_traces=in_memory_traces,
+        external_trace_loader=external_trace_loader, fold_id_filter=fold_id_filter,
+    )
+    chosen: list[tuple[int, str, int, int, dict[str, Any], set[str], str]] = []
+    used_tokens = 48
+    total_matches = 0
+    match_cap = max(1, int(max_matches))
+    max_taint_int = int(controller_taint)
+
+    for fid, src_key, seq, arc_taint, entry in raw_candidates:
+        if total_matches >= match_cap:
+            break
+        args_obj = entry.get("arguments") if isinstance(entry.get("arguments"), dict) else {}
+        raw_res = str(entry.get("result") or "")
+        if norm_path and norm_path.lower() not in json.dumps(args_obj, sort_keys=True).lower() and norm_path.lower() not in raw_res.lower():
+            continue
+        snippets, added = _grep_entry_snippets(raw_res, rx=rx, ctx_n=ctx_n, remaining_matches=match_cap - total_matches)
+        if not snippets:
+            continue
+        total_matches += added
+        tool_name = str(entry.get("tool") or "tool")
+        block = f"### Fold #{fid} | Trace #{seq} | `{tool_name}`\n" + "\n---\n".join(snippets)
+        block_tok = math.ceil(len(block) / 4)
+        if used_tokens + block_tok > token_budget and chosen:
+            break
+        if used_tokens + block_tok > token_budget:
+            block = block[: max(120, (token_budget - used_tokens) * 4)] + "\n... [clipped for headroom]"
+            block_tok = math.ceil(len(block) / 4)
+        entry_taint = int(entry.get("taint_level", arc_taint))
+        max_taint_int = max(max_taint_int, arc_taint, entry_taint)
+        ents = extract_structural_entities(tool=tool_name, args=args_obj, result_text="\n".join(snippets))
+        chosen.append((fid, src_key, seq, entry_taint, entry, ents, block))
+        used_tokens += block_tok
+
+    if not chosen:
+        return None, "no_grep_matches"
+    return _format_unfold_selection(chosen=chosen, trigger="grep_trace", max_taint_int=max_taint_int), "ok"
+
+
+def _format_unfold_entry_block(
+    *,
+    fid: int,
+    seq: int,
+    entry: dict[str, Any],
+    remaining_chars: int,
+    exact_query: str,
+    q_words: set[str],
+) -> tuple[str, int]:
+    raw_res = _clip_result_around_matches(
+        str(entry.get("result") or ""),
+        min(remaining_chars - 120, 4800),
+        exact_query=exact_query,
+        q_words=q_words,
+    )
+    args_blob = json.dumps(entry.get("arguments") or {}, sort_keys=True)
+    status_tag = "ERROR" if entry.get("is_error") else "OK"
+    block = (
+        f"### Fold #{fid} | Trace #{seq} | `{entry.get('tool', 'tool')}`({args_blob}) -> {status_tag}\n"
+        f"{raw_res.replace(chr(0x2014), ' - ')}"
+    )
+    return block, math.ceil(len(block) / 4)
 
 
 def select_unfold_slice(
@@ -1026,12 +1251,13 @@ def select_unfold_slice(
     contact_map: DependencyContactMap,
     archives: list[FoldArchiveRecord],
     in_memory_traces: list[dict[str, Any]],
-    already_rehydrated_seqs: set[int],
+    already_rehydrated_seqs: set[Any],
     working_tokens: int,
     context_window: int,
     controller_taint: TrustTier = TrustTier.T1_HUMAN_DIRECT,
     external_trace_loader: Callable[[str], list[dict[str, Any]]] | None = None,
     fold_id_filter: int | None = None,
+    exact_query: str = "",
     max_headroom_ratio: float = 0.75,
     max_slice_tokens: int = 4000,
     max_entries: int = 6,
@@ -1048,68 +1274,181 @@ def select_unfold_slice(
     direct_ents = {e for e in query_entities if e} | extract_structural_entities(user_text=query_text)
     neighbor_ents = contact_map.neighbors(direct_ents, max_hops=1)
     q_words = _query_keywords(query_text)
+    eff_exact = (exact_query or query_text or "").strip()
     raw_candidates = _collect_archived_candidates(
-        archives=archives,
-        in_memory_traces=in_memory_traces,
-        external_trace_loader=external_trace_loader,
-        fold_id_filter=fold_id_filter,
+        archives=archives, in_memory_traces=in_memory_traces,
+        external_trace_loader=external_trace_loader, fold_id_filter=fold_id_filter,
     )
-    scored: list[tuple[float, int, int, int, dict[str, Any], set[str]]] = []
-    for fid, seq, arc_taint, entry in raw_candidates:
-        if seq in already_rehydrated_seqs:
+    scored: list[tuple[float, int, str, int, int, dict[str, Any], set[str]]] = []
+    for fid, src_key, seq, arc_taint, entry in raw_candidates:
+        if seq in already_rehydrated_seqs or (src_key, seq) in already_rehydrated_seqs:
             continue
         score, ents = _score_unfold_candidate(
-            entry, seq=seq, direct_entities=direct_ents, neighbor_entities=neighbor_ents,
-            q_words=q_words, contact_map=contact_map,
+            entry, seq=seq, source_key=src_key, direct_entities=direct_ents,
+            neighbor_entities=neighbor_ents, q_words=q_words, contact_map=contact_map,
+            exact_query=eff_exact,
         )
         if score > 0.0:
-            scored.append((score, fid, seq, arc_taint, entry, ents))
+            scored.append((score, fid, src_key, seq, arc_taint, entry, ents))
     if not scored:
         return None, "no_matching_pre_fold_traces"
 
-    scored.sort(key=lambda item: (item[0], item[2]), reverse=True)
-    chosen: list[tuple[int, int, int, dict[str, Any], set[str], str]] = []
+    scored.sort(key=lambda item: (item[0], item[3]), reverse=True)
+    chosen: list[tuple[int, str, int, int, dict[str, Any], set[str], str]] = []
     used_tokens = 80
     max_taint_int = int(controller_taint)
-    for _score, fid, seq, arc_taint, entry, ents in scored:
+    for _score, fid, src_key, seq, arc_taint, entry, ents in scored:
         if len(chosen) >= max(1, int(max_entries)):
             break
         remaining_chars = max(0, (token_budget - used_tokens) * 4)
         if remaining_chars < 200:
             break
-        raw_res = str(entry.get("result") or "")
-        entry_cap = min(remaining_chars - 120, 4800)
-        if len(raw_res) > entry_cap and entry_cap > 240:
-            head_n = int(entry_cap * 0.65)
-            tail_n = max(80, entry_cap - head_n - 40)
-            raw_res = raw_res[:head_n] + "\n... [clipped for headroom] ...\n" + raw_res[-tail_n:]
-        args_blob = json.dumps(entry.get("arguments") or {}, sort_keys=True)
-        status_tag = "ERROR" if entry.get("is_error") else "OK"
-        block = (
-            f"### Fold #{fid} | Trace #{seq} | `{entry.get('tool', 'tool')}`({args_blob}) -> {status_tag}\n"
-            f"{raw_res.replace(chr(0x2014), ' - ')}"
+        block, block_tok = _format_unfold_entry_block(
+            fid=fid, seq=seq, entry=entry, remaining_chars=remaining_chars,
+            exact_query=eff_exact, q_words=q_words,
         )
-        block_tok = math.ceil(len(block) / 4)
         if used_tokens + block_tok > token_budget and chosen:
             break
         entry_taint = int(entry.get("taint_level", arc_taint))
         max_taint_int = max(max_taint_int, arc_taint, entry_taint)
-        chosen.append((fid, seq, entry_taint, entry, ents, block))
+        chosen.append((fid, src_key, seq, entry_taint, entry, ents, block))
         used_tokens += block_tok
     if not chosen:
         return None, "insufficient_context_headroom"
     return _format_unfold_selection(chosen=chosen, trigger=trigger, max_taint_int=max_taint_int), "ok"
 
 
+def is_masked_tool_output(text: str) -> bool:
+    """Return True if a `function_result` payload has already been replaced with an archive stub."""
+    return str(text or "").lstrip().startswith(MASKED_OUTPUT_PREFIX)
+
+
+def build_masked_tool_stub(
+    tool_name: str,
+    raw_text: str,
+    *,
+    seq: int | None = None,
+    call_id: str = "",
+    is_error: bool = False,
+    taint_level: int = int(TrustTier.T1_HUMAN_DIRECT),
+) -> str:
+    """Build a compact lossless-archive pointer stub for an aged `function_result` step."""
+    clean_tool = str(tool_name or "tool").strip() or "tool"
+    raw = str(raw_text or "")
+    lines = raw.splitlines()
+    orig_lines = len(lines)
+    orig_chars = len(raw)
+    ref = f"#{int(seq)}" if seq is not None else (f"call_id={call_id}" if call_id else clean_tool)
+    status = " | ERROR" if is_error else ""
+    is_untrusted = (
+        int(taint_level) >= int(TrustTier.T3_EXTERNAL_UNTRUSTED)
+        or clean_tool in _UNTRUSTED_MASK_TOOLS
+        or "<untrusted_" in raw
+        or "<archived_data" in raw
+    )
+    if is_untrusted:
+        return (
+            f"{MASKED_OUTPUT_PREFIX} ({ref} | {clean_tool}{status} | "
+            f"{orig_lines} lines, {orig_chars} chars | T3 Data-Only); "
+            'call inspect_folded_trace(query=..., mode="grep") to inspect]'
+        )
+    header = (
+        f"{MASKED_OUTPUT_PREFIX} ({ref} | {clean_tool}{status} | "
+        f"{orig_lines} lines, {orig_chars} chars); "
+        'call inspect_folded_trace(query=..., mode="grep") for exact lines]'
+    )
+    preview_lines: list[str] = [header]
+    first_nonempty = ""
+    for ln in lines:
+        s = ln.strip().replace(chr(0x2014), " - ")
+        if s:
+            first_nonempty = s[:160]
+            preview_lines.append(f"head: {first_nonempty}")
+            break
+    highlights: list[str] = []
+    for ln in lines:
+        s = ln.strip().replace(chr(0x2014), " - ")
+        if not s or s[:160] == first_nonempty:
+            continue
+        if _STUB_HIGHLIGHT_RE.search(s):
+            clipped = s[:160]
+            if clipped not in highlights:
+                highlights.append(clipped)
+                if len(highlights) >= 3:
+                    break
+    for hl in highlights:
+        preview_lines.append(f"note: {hl}")
+    return "\n".join(preview_lines)
+
+
+def _extract_step_result_text(step: dict[str, Any]) -> str:
+    raw_res = step.get("result")
+    if isinstance(raw_res, str):
+        return raw_res
+    if isinstance(raw_res, list):
+        parts = [
+            str(item.get("text") or "")
+            for item in raw_res
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def plan_step_output_masking(
+    steps: list[dict[str, Any]],
+    *,
+    keep_recent_tail_steps: int,
+    seq_by_call_id: dict[str, int] | None = None,
+    taint_level: int = int(TrustTier.T1_HUMAN_DIRECT),
+    min_step_savings: int = 120,
+) -> tuple[list[int], dict[int, int], dict[int, str]]:
+    """Compute per-step token weights, candidate savings, and archive stubs for aged `function_result` steps."""
+    step_tokens = [max(1, math.ceil(len(json.dumps(st, ensure_ascii=False)) / 4)) for st in steps]
+    cutoff = max(0, len(steps) - max(0, int(keep_recent_tail_steps)))
+    seq_map = seq_by_call_id or {}
+    candidate_savings: dict[int, int] = {}
+    stubs_by_idx: dict[int, str] = {}
+    for idx in range(cutoff):
+        st = steps[idx]
+        if not isinstance(st, dict) or st.get("type") != "function_result":
+            continue
+        raw_txt = _extract_step_result_text(st)
+        if not raw_txt or is_masked_tool_output(raw_txt):
+            continue
+        call_id = str(st.get("call_id") or "")
+        tool_name = str(st.get("name") or "tool")
+        stub = build_masked_tool_stub(
+            tool_name,
+            raw_txt,
+            seq=seq_map.get(call_id),
+            call_id=call_id,
+            is_error=bool(st.get("is_error")),
+            taint_level=taint_level,
+        )
+        raw_tok = math.ceil(len(raw_txt) / 4)
+        stub_tok = math.ceil(len(stub) / 4)
+        saved_tok = raw_tok - stub_tok
+        if saved_tok >= max(1, int(min_step_savings)):
+            candidate_savings[idx] = saved_tok
+            stubs_by_idx[idx] = stub
+    return step_tokens, candidate_savings, stubs_by_idx
+
+
 __all__ = [
     "ConvergenceAssessment",
     "DependencyContactMap",
     "FoldArchiveRecord",
+    "MASKED_OUTPUT_PREFIX",
     "UnfoldSelection",
     "VerifiedUnit",
     "VerifiedUnitLedger",
     "assess_convergence",
+    "build_masked_tool_stub",
     "extract_structural_entities",
     "format_entity_label",
+    "grep_folded_traces",
+    "is_masked_tool_output",
+    "plan_step_output_masking",
     "select_unfold_slice",
 ]
