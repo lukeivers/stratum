@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
 
 CREATE INDEX IF NOT EXISTS idx_notes_active  ON stack_notes(doc_status, valid_to, source_uri);
 CREATE INDEX IF NOT EXISTS idx_items_active  ON memory_items(status, valid_to, scope, provenance);
+CREATE INDEX IF NOT EXISTS idx_items_kind    ON memory_items(kind, provenance, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_items_global_rules ON memory_items(recorded_at DESC) WHERE kind = 'constraint' AND scope = 'global' AND status = 'active' AND valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_subject ON memory_items(subject_key, status, valid_to);
 CREATE INDEX IF NOT EXISTS idx_items_pending ON memory_items(pending_reconcile, recorded_at);
