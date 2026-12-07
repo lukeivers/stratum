@@ -26,6 +26,11 @@ from stratum.memory_schema import (
     sanitize_porter_fts5_query,
     scrub_memory_text,
 )
+from stratum.memory_staleness import (
+    StalenessIndex,
+    is_partial_retention,
+    word_boundary_mentions,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +48,9 @@ class MemoryStore:
         self._ro_local = threading.local()
         self._ro_conns: list[sqlite3.Connection] = []
         self._recent_t1: collections.deque[dict[str, Any]] = collections.deque(maxlen=5)
+        self._staleness_lock = threading.Lock()
+        self._staleness_gen: int = 0
+        self._staleness_cache: tuple[tuple[int, int, int], StalenessIndex] | None = None
         self._init_db()
 
     def _init_db(self) -> None:
@@ -323,6 +331,7 @@ class MemoryStore:
                 else:
                     self._delete_fts(conn, note_id, "stack_notes")
                 conn.commit()
+                self._staleness_gen += 1
                 row = conn.execute("SELECT * FROM stack_notes WHERE note_id = ?", (note_id,)).fetchone()
                 return dict(row) if row is not None else {}
             finally:
@@ -345,10 +354,15 @@ class MemoryStore:
             return "quarantined_untrusted"
         if not supersede_subject or not subject_key or status != "active":
             return status
+        # Never allow a generic scope catch-all slot (`*_fact`) to wipe unrelated items.
+        if subject_key.endswith("_fact"):
+            return status
         # Wall 3: Supersession Hierarchy (T2/T3 NEVER supersedes T1!)
+        # Fact/decision slot supersession never wipes unrelated human constraint rules.
+        kind_clause = "" if kind == "constraint" else " AND kind != 'constraint'"
         existing = conn.execute(
             "SELECT memory_id, provenance FROM memory_items "
-            "WHERE subject_key = ? AND status = 'active' AND valid_to IS NULL AND memory_id != ?",
+            f"WHERE subject_key = ? AND status = 'active' AND valid_to IS NULL AND memory_id != ?{kind_clause}",
             (subject_key, memory_id),
         ).fetchall()
         has_higher_t1 = any(int(r["provenance"]) <= int(TrustTier.T1_HUMAN_DIRECT) for r in existing)
@@ -427,6 +441,8 @@ class MemoryStore:
                 else:
                     self._delete_fts(conn, memory_id, "memory_items")
                 conn.commit()
+                if self._should_invalidate_staleness(kind, text):
+                    self._staleness_gen += 1
                 row = conn.execute("SELECT * FROM memory_items WHERE memory_id = ?", (memory_id,)).fetchone()
                 return dict(row) if row is not None else None
             finally:
@@ -529,6 +545,68 @@ class MemoryStore:
 
 
 
+    def _should_invalidate_staleness(self, kind: str, text: str) -> bool:
+        if kind in ("decision", "architectural_precedent"):
+            return True
+        with self._ring_lock:
+            cached = self._staleness_cache
+        if cached is None:
+            return False
+        idx = cached[1]
+        return (not idx.is_empty()) and idx.touches_text(text)
+
+    def get_staleness_index(self) -> StalenessIndex:
+        """Return thread-safe cached read-time `StalenessIndex`, rebuilt only when transitions/links change."""
+        conn = self.ro_conn()
+        dec_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM memory_items "
+            "WHERE kind IN ('decision', 'architectural_precedent') AND provenance <= ?",
+            (int(TrustTier.T1_HUMAN_DIRECT),),
+        ).fetchone()
+        sig = (self._staleness_gen, int(dec_row[0]), int(dec_row[1]))
+        with self._ring_lock:
+            cached = self._staleness_cache
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        with self._staleness_lock:
+            with self._ring_lock:
+                cached = self._staleness_cache
+                if cached is not None and cached[0] == sig:
+                    return cached[1]
+            idx = StalenessIndex.build_from_conn(conn)
+            with self._ring_lock:
+                self._staleness_cache = (sig, idx)
+            return idx
+
+    def find_slot_for_value(
+        self,
+        value_token: str,
+        *,
+        max_provenance: int = int(TrustTier.T1_HUMAN_DIRECT),
+    ) -> str:
+        """Find an existing chain slot (`decision`, `slot_*`, or canonical singleton) mentioning `value_token`."""
+        ntok = normalize_key(value_token)
+        if len(ntok) < 2:
+            return ""
+        esc = ntok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = self.ro_conn().execute(
+            "SELECT subject_key, text FROM memory_items "
+            "WHERE status = 'active' AND valid_to IS NULL AND provenance <= ? AND subject_key != '' "
+            "AND (kind = 'decision' OR subject_key LIKE 'slot\\_%' ESCAPE '\\' "
+            "     OR subject_key IN ('primary_database', 'deploy_target', 'retry_policy', 'notice_cutoff')) "
+            "AND subject_key NOT LIKE '%\\_fact' ESCAPE '\\' "
+            "AND lower(text) LIKE ? ESCAPE '\\' "
+            "ORDER BY recorded_at DESC, source_turn_id DESC, rowid DESC LIMIT 20",
+            (int(max_provenance), f"%{esc}%"),
+        ).fetchall()
+        for r in rows:
+            txt = str(r["text"] or "")
+            if is_partial_retention(txt):
+                continue
+            if word_boundary_mentions(txt, value_token):
+                return str(r["subject_key"])
+        return ""
+
     def supersede_matching_active_items(
         self,
         *,
@@ -536,19 +614,32 @@ class MemoryStore:
         new_memory_id: str,
         max_provenance: int,
         now_ts: str,
+        replacement_token: str = "",
+        skip_partial_retention: bool = True,
     ) -> int:
-        """Mark active human-authored memory items matching `token` as superseded."""
+        """Mark active human-authored memory items mentioning `token` (word-boundary, non-partial) as superseded."""
+        ntok = normalize_key(token)
+        if len(ntok) < 2:
+            return 0
+        esc = ntok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         count = 0
         with self._write_lock:
             conn = self._open_rw()
             try:
                 rows = conn.execute(
-                    "SELECT memory_id FROM memory_items "
+                    "SELECT memory_id, text FROM memory_items "
                     "WHERE status = 'active' AND valid_to IS NULL AND memory_id != ? AND provenance <= ? "
-                    "AND lower(text) LIKE ?",
-                    (new_memory_id, int(max_provenance), f"%{token}%"),
+                    "AND lower(text) LIKE ? ESCAPE '\\'",
+                    (new_memory_id, int(max_provenance), f"%{esc}%"),
                 ).fetchall()
                 for r in rows:
+                    txt = str(r["text"] or "")
+                    if not word_boundary_mentions(txt, token):
+                        continue
+                    if skip_partial_retention and is_partial_retention(txt):
+                        continue
+                    if replacement_token and word_boundary_mentions(txt, replacement_token):
+                        continue
                     mid = str(r["memory_id"])
                     conn.execute(
                         "UPDATE memory_items SET status = 'superseded', valid_to = ?, retired_at = ?, superseded_by = ? "
@@ -558,6 +649,8 @@ class MemoryStore:
                     self._delete_fts(conn, mid, "memory_items")
                     count += 1
                 conn.commit()
+                if count:
+                    self._staleness_gen += 1
             finally:
                 conn.close()
         return count
@@ -721,6 +814,7 @@ class MemoryStore:
                 else:
                     raise ValueError(f"Unsupported forget target_kind: {target_kind!r}")
                 conn.commit()
+                self._staleness_gen += 1
             finally:
                 conn.close()
 
@@ -766,10 +860,12 @@ class MemoryStore:
             conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (record_id,))
             self._delete_fts(conn, record_id, "memory_items")
             conn.commit()
+            self._staleness_gen += 1
             return {"record_id": record_id, "dismissed": True}
         else:
             raise ValueError(f"Unsupported action {act!r} for memory_items.")
         conn.commit()
+        self._staleness_gen += 1
         updated = conn.execute("SELECT * FROM memory_items WHERE memory_id = ?", (record_id,)).fetchone()
         return dict(updated) if updated is not None else {}
 
@@ -997,7 +1093,7 @@ class MemoryStore:
         rows = conn.execute(
             "SELECT memory_id, kind, text, status, valid_from, valid_to, recorded_at, retired_at, superseded_by, "
             "source_thread_id, source_node_id, source_turn_id FROM memory_items "
-            "WHERE subject_key = ? ORDER BY recorded_at ASC",
+            "WHERE subject_key = ? ORDER BY recorded_at ASC, source_turn_id ASC, rowid ASC",
             (target_subject,),
         ).fetchall()
         return {"subject_key": target_subject, "items": [dict(r) for r in rows]}

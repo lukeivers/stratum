@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from stratum.contracts import DEFAULT_SCOPE_REGISTRY, ScopeRegistry, TrustTier, make_nonce_envelope, now_iso_utc
+from stratum.memory_staleness import StalenessIndex
 from stratum.memory_store import (
     MemoryStore,
     normalize_key,
@@ -267,7 +268,7 @@ class MemoryRecallEngine:
         tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{4,}", query_text or "")][:8]
         rows = conn.execute(
             "SELECT memory_id, subject_key, text, status, valid_from, valid_to, recorded_at, source_thread_id, source_turn_id "
-            "FROM memory_items WHERE subject_key != '' ORDER BY recorded_at ASC LIMIT 80"
+            "FROM memory_items WHERE subject_key != '' ORDER BY recorded_at ASC, source_turn_id ASC, rowid ASC LIMIT 80"
         ).fetchall()
         by_subj: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -420,6 +421,7 @@ class MemoryRecallEngine:
         t1_lines: list[str],
         t2_lines: list[str],
         t3_pointers: list[str],
+        staleness_idx: StalenessIndex | None = None,
     ) -> tuple[str, bool, str]:
         sections: list[str] = []
         needs_esc = False
@@ -442,6 +444,8 @@ class MemoryRecallEngine:
                 sections.append(t1_joined)
             if not is_fast and (t2_lines or graph_hits):
                 g_lines = [f"- Graph Note `{gh['note_id']}` ({gh['title']}, {gh['source_uri']})" for gh in graph_hits[:12]]
+                if staleness_idx is not None and not staleness_idx.is_empty():
+                    g_lines = [staleness_idx.annotate_line(ln) for ln in g_lines]
                 t2_inner = "\n".join(dict.fromkeys([*g_lines, *t2_lines]))
                 used = sum(len(s) for s in sections)
                 t2_budget = max(400, max_chars - used - 260)
@@ -550,10 +554,18 @@ class MemoryRecallEngine:
                 prog_s = f" [progress: {lp['progress_note']}]" if lp.get("progress_note") else ""
                 t1_lines.append(f"- Open loop{due_s}: {lp['title']}{prog_s}")
 
+        staleness_idx: StalenessIndex | None = None
+        if t1_lines or t2_lines or graph_hits:
+            staleness_idx = self.store.get_staleness_index()
+            if not staleness_idx.is_empty():
+                t1_lines = [staleness_idx.annotate_line(ln) for ln in t1_lines]
+                t2_lines = [staleness_idx.annotate_line(ln) for ln in t2_lines]
+
         block, over_esc, over_reason = self._assemble_recall_block(
             is_fast=is_fast, veto_active=veto_active, unseen_entities=unseen_entities,
             completeness_hdr=completeness_hdr, graph_hits=graph_hits, hist_lines=hist_lines,
             t1_lines=t1_lines, t2_lines=t2_lines, t3_pointers=t3_pointers,
+            staleness_idx=staleness_idx,
         )
         if over_esc and not needs_esc:
             needs_esc, esc_reason = True, over_reason
